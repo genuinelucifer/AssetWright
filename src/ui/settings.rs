@@ -3,6 +3,7 @@
 use eframe::egui;
 
 use crate::config::{AppConfig, BinaryStatus};
+use crate::state::LlmConnectionState;
 
 /// Action triggered inside the Settings window that the parent app should handle.
 #[derive(Debug, Default)]
@@ -17,6 +18,7 @@ pub fn show_settings_window(
     ctx: &egui::Context,
     open: &mut bool,
     config: &mut AppConfig,
+    llm_state: &LlmConnectionState,
 ) -> SettingsAction {
     let mut action = SettingsAction::default();
     if !*open {
@@ -67,16 +69,51 @@ pub fn show_settings_window(
                     ui.end_row();
 
                     ui.label("Model Override:");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut config.llm_model)
-                                .hint_text("(Optional) Leave blank to auto-select active model")
-                                .desired_width(340.0),
-                        )
-                        .changed()
-                    {
-                        action.config_changed = true;
-                    }
+                    ui.vertical(|ui| {
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut config.llm_model)
+                                    .hint_text("(Auto) First available chat model")
+                                    .desired_width(340.0),
+                            )
+                            .changed()
+                        {
+                            action.config_changed = true;
+                        }
+                        if let LlmConnectionState::Connected { models } = llm_state
+                            && !models.is_empty()
+                        {
+                            let selected_label = if config.llm_model.trim().is_empty() {
+                                format!("Auto ({})", models[0])
+                            } else {
+                                config.llm_model.clone()
+                            };
+                            egui::ComboBox::from_id_salt("llm_detected_models_combo")
+                                .selected_text(selected_label)
+                                .width(340.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            config.llm_model.trim().is_empty(),
+                                            format!("Auto ({})", models[0]),
+                                        )
+                                        .clicked()
+                                    {
+                                        config.llm_model.clear();
+                                        action.config_changed = true;
+                                    }
+                                    for m in models {
+                                        if ui
+                                            .selectable_label(config.llm_model == *m, m)
+                                            .clicked()
+                                        {
+                                            config.llm_model = m.clone();
+                                            action.config_changed = true;
+                                        }
+                                    }
+                                });
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Timeout (s):");

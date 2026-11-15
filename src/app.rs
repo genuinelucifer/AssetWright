@@ -3,11 +3,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
 
 use eframe::{CreationContext, egui};
 use egui_model_viewer::ModelViewer;
 
 use crate::config::{AppConfig, DEFAULT_CONFIG_FILE, ViewSide};
+use crate::llm::{LlmClient, LlmClientConfig};
 use crate::state::{
     AppEvent, LlmConnectionState, LoadedImageAsset, LogBuffer, LogLevel, PipelineProgress,
     PipelineStage, SpritesheetMeta, StepState, decode_color_image,
@@ -53,7 +56,9 @@ impl AssetGeneratorApp {
         let config = AppConfig::load_or_default(&config_path);
         Self::apply_theme(&cc.egui_ctx, config.dark_mode);
         let model_viewer = ModelViewer::new_optional(cc.wgpu_render_state.as_ref());
-        Self::with_config_and_viewer(config_path, config, model_viewer)
+        let mut app = Self::with_config_and_viewer(config_path, config, model_viewer);
+        app.spawn_llm_health_check(cc.egui_ctx.clone());
+        app
     }
 
     /// Creates a headless [`AssetGeneratorApp`] suitable for automated UI & state integration tests.
@@ -157,8 +162,12 @@ impl AssetGeneratorApp {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
 
-        let settings_action =
-            show_settings_window(&ctx, &mut self.settings_open, &mut self.config);
+        let settings_action = show_settings_window(
+            &ctx,
+            &mut self.settings_open,
+            &mut self.config,
+            &self.llm_state,
+        );
         if settings_action.theme_changed {
             Self::apply_theme(&ctx, self.config.dark_mode);
         }
@@ -166,18 +175,62 @@ impl AssetGeneratorApp {
             self.persist_config();
         }
         if settings_action.test_llm_clicked {
-            self.logs.push(
-                LogLevel::Info,
-                format!(
-                    "LLM connection test ({}) will be wired in Phase 2.",
-                    self.config.llm_base_url
-                ),
-            );
+            self.spawn_llm_health_check(ctx);
         }
 
         self.render_top_bar(ui);
         self.render_left_sidebar(ui);
         self.render_central_viewports(ui);
+    }
+
+    /// Spawns a non-blocking check against `GET {llm_base_url}/models`.
+    pub fn spawn_llm_health_check(&mut self, ctx: egui::Context) {
+        self.llm_state = LlmConnectionState::Checking;
+        let llm_cfg = self.build_llm_client_config();
+        let tx = self.event_tx.clone();
+
+        thread::spawn(move || {
+            let outcome = LlmClient::new(llm_cfg)
+                .and_then(|client| client.list_chat_models())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::LlmHealthResult(outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Spawns a background worker to refine `self.raw_prompt` via the local LLM.
+    pub fn spawn_prompt_refinement(&mut self, ctx: egui::Context) {
+        let raw = self.raw_prompt.trim().to_string();
+        if raw.is_empty() || self.stage.is_busy() {
+            return;
+        }
+        self.stage = PipelineStage::RefiningPrompt;
+        self.logs.push(
+            LogLevel::Stage,
+            format!(
+                "Refining character prompt via Local LLM ({})...",
+                self.config.llm_base_url
+            ),
+        );
+
+        let llm_cfg = self.build_llm_client_config();
+        let tx = self.event_tx.clone();
+
+        thread::spawn(move || {
+            let outcome = LlmClient::new(llm_cfg)
+                .and_then(|client| client.refine_character_prompt(&raw))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::PromptRefined(outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    fn build_llm_client_config(&self) -> LlmClientConfig {
+        LlmClientConfig {
+            base_url: self.config.llm_base_url.clone(),
+            model_override: self.config.llm_model.clone(),
+            timeout: Duration::from_secs(self.config.llm_timeout_secs.max(5)),
+        }
     }
 
     fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
@@ -452,19 +505,29 @@ impl AssetGeneratorApp {
                     }
 
                     ui.separator();
-                    self.render_llm_status_pill(ui);
+                    let clicked_pill = self.render_llm_status_pill(ui);
+                    if clicked_pill && self.llm_state != LlmConnectionState::Checking {
+                        let ctx = ui.ctx().clone();
+                        self.spawn_llm_health_check(ctx);
+                    }
                 });
             });
             ui.add_space(4.0);
         });
     }
 
-    fn render_llm_status_pill(&self, ui: &mut egui::Ui) {
+    fn render_llm_status_pill(&self, ui: &mut egui::Ui) -> bool {
         let dark = ui.visuals().dark_mode;
         match &self.llm_state {
-            LlmConnectionState::NotChecked => {
-                ui.weak(format!("● LLM: {}", self.config.llm_base_url));
-            }
+            LlmConnectionState::NotChecked => ui
+                .add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("● LLM: {}", self.config.llm_base_url)).weak(),
+                    )
+                    .sense(egui::Sense::click()),
+                )
+                .on_hover_text("Click to test Local LLM connection")
+                .clicked(),
             LlmConnectionState::Checking => {
                 let col = if dark {
                     egui::Color32::from_rgb(240, 195, 80)
@@ -472,18 +535,25 @@ impl AssetGeneratorApp {
                     egui::Color32::from_rgb(180, 110, 10)
                 };
                 ui.colored_label(col, "◌ Checking Local LLM...");
+                false
             }
             LlmConnectionState::Connected { models } => {
-                let active = models
-                    .first()
-                    .map(|s| s.as_str())
-                    .unwrap_or("Connected");
+                let active = if !self.config.llm_model.trim().is_empty() {
+                    self.config.llm_model.trim()
+                } else {
+                    models.first().map(|s| s.as_str()).unwrap_or("Connected")
+                };
                 let col = if dark {
                     egui::Color32::from_rgb(90, 215, 125)
                 } else {
                     egui::Color32::from_rgb(25, 135, 60)
                 };
-                ui.colored_label(col, format!("● LLM: {active}"));
+                ui.add(
+                    egui::Label::new(egui::RichText::new(format!("● LLM: {active}")).color(col))
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_text("Click to refresh Local LLM models")
+                .clicked()
             }
             LlmConnectionState::Offline(reason) => {
                 let col = if dark {
@@ -491,8 +561,12 @@ impl AssetGeneratorApp {
                 } else {
                     egui::Color32::from_rgb(195, 40, 40)
                 };
-                ui.colored_label(col, "● LLM Offline")
-                    .on_hover_text(reason);
+                ui.add(
+                    egui::Label::new(egui::RichText::new("● LLM Offline").color(col))
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_text(format!("{reason}\n(Click to retry)"))
+                .clicked()
             }
         }
     }
@@ -590,10 +664,12 @@ impl AssetGeneratorApp {
                                 .on_hover_text("Send prompt to localhost LLM to optimize for A-pose 3D character reconstruction")
                                 .clicked()
                             {
-                                self.logs.push(
-                                    LogLevel::Info,
-                                    "Local LLM prompt refinement will be wired in Phase 2.",
-                                );
+                                let ctx = ui.ctx().clone();
+                                self.spawn_prompt_refinement(ctx);
+                            }
+
+                            if self.stage == PipelineStage::RefiningPrompt {
+                                ui.add(egui::Spinner::new().size(15.0));
                             }
 
                             if ui
