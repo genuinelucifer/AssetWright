@@ -1,0 +1,539 @@
+//! Central workspace viewports: 2D Concept Image, 3D Model (`egui_model_viewer`), and 2D Spritesheet.
+
+use std::path::PathBuf;
+
+use eframe::egui;
+use egui_model_viewer::{ModelViewer, ModelViewerResponse};
+
+use crate::state::{LoadedImageAsset, PipelineStage, SpritesheetMeta};
+
+/// Persistent UI toggles for the three viewports.
+#[derive(Debug, Clone)]
+pub struct ViewportSettings {
+    pub concept_checkerboard: bool,
+    pub spritesheet_checkerboard: bool,
+    pub spritesheet_show_grid: bool,
+    pub spritesheet_pixel_crisp: bool,
+}
+
+impl Default for ViewportSettings {
+    fn default() -> Self {
+        Self {
+            concept_checkerboard: true,
+            spritesheet_checkerboard: true,
+            spritesheet_show_grid: true,
+            spritesheet_pixel_crisp: false,
+        }
+    }
+}
+
+/// Events emitted by user interactions inside the 3 viewports.
+#[derive(Debug, Default)]
+pub struct ViewportActions {
+    pub load_concept_png: Option<PathBuf>,
+    pub clear_concept: bool,
+    pub load_glb_path: Option<PathBuf>,
+    pub clear_glb: bool,
+    pub load_spritesheet_png: Option<PathBuf>,
+    pub clear_spritesheet: bool,
+    pub spritesheet_filter_toggled: bool,
+    pub model_viewer_loaded: bool,
+    pub model_viewer_error: Option<String>,
+}
+
+/// Computes the largest centered rectangle inside `bounds` that preserves `aspect = width / height`.
+pub fn fit_aspect_rect(bounds: egui::Rect, width: f32, height: f32) -> egui::Rect {
+    if width <= 0.0 || height <= 0.0 || bounds.width() <= 1.0 || bounds.height() <= 1.0 {
+        return bounds;
+    }
+    let aspect = width / height;
+    let avail_w = bounds.width();
+    let avail_h = bounds.height();
+
+    let (draw_w, draw_h) = if avail_w / avail_h > aspect {
+        (avail_h * aspect, avail_h)
+    } else {
+        (avail_w, avail_w / aspect)
+    };
+
+    egui::Rect::from_center_size(bounds.center(), egui::vec2(draw_w, draw_h))
+}
+
+/// Paints a clean alpha checkerboard behind transparent RGBA game assets, adapting to Dark/Light mode.
+pub fn paint_checkerboard(painter: &egui::Painter, rect: egui::Rect, dark_mode: bool) {
+    let clipped = painter.with_clip_rect(rect);
+    let (base, alt) = if dark_mode {
+        (
+            egui::Color32::from_rgb(34, 36, 40),
+            egui::Color32::from_rgb(50, 53, 59),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(246, 247, 249),
+            egui::Color32::from_rgb(220, 224, 230),
+        )
+    };
+    clipped.rect_filled(rect, 0.0, base);
+
+    // Choose a tile size that caps draw calls on very large screens.
+    let min_tile = ((rect.width().max(rect.height())) / 48.0).max(12.0);
+    let cols = (rect.width() / min_tile).ceil() as usize;
+    let rows = (rect.height() / min_tile).ceil() as usize;
+
+    for r in 0..rows {
+        for c in 0..cols {
+            if (r + c) % 2 == 1 {
+                let min = egui::pos2(
+                    rect.left() + (c as f32) * min_tile,
+                    rect.top() + (r as f32) * min_tile,
+                );
+                let max = egui::pos2(
+                    (min.x + min_tile).min(rect.right()),
+                    (min.y + min_tile).min(rect.bottom()),
+                );
+                clipped.rect_filled(egui::Rect::from_min_max(min, max), 0.0, alt);
+            }
+        }
+    }
+}
+
+/// Renders Viewport 1: 2D Isolated RGBA Character Concept.
+pub fn show_concept_viewport(
+    ui: &mut egui::Ui,
+    asset: Option<&LoadedImageAsset>,
+    stage: &PipelineStage,
+    vp_settings: &mut ViewportSettings,
+    actions: &mut ViewportActions,
+) {
+    viewport_card_frame(ui).show(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.strong("1. 2D Concept (RGBA)");
+                if let Some(img) = asset {
+                    ui.weak(format!("{}×{}", img.width, img.height));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if asset.is_some()
+                        && ui
+                            .small_button("✕")
+                            .on_hover_text("Clear 2D concept viewport")
+                            .clicked()
+                    {
+                        actions.clear_concept = true;
+                    }
+                    if ui
+                        .small_button("📂 PNG")
+                        .on_hover_text("Load an existing PNG image to preview")
+                        .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("PNG / JPEG Image", &["png", "jpg", "jpeg"])
+                            .pick_file()
+                    {
+                        actions.load_concept_png = Some(path);
+                    }
+                    ui.checkbox(&mut vp_settings.concept_checkerboard, "Checker");
+                });
+            });
+
+            ui.add_space(4.0);
+
+            let avail = ui.available_size().max(egui::vec2(32.0, 32.0));
+            let (canvas_rect, response) = ui.allocate_exact_size(avail, egui::Sense::hover());
+            let painter = ui.painter_at(canvas_rect);
+            painter.rect_filled(canvas_rect, 6.0, ui.visuals().extreme_bg_color);
+            painter.rect_stroke(
+                canvas_rect,
+                6.0,
+                ui.visuals().widgets.noninteractive.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+
+            let inner = canvas_rect.shrink(6.0);
+            if let Some(img) = asset {
+                let draw_rect = fit_aspect_rect(inner, img.width as f32, img.height as f32);
+                if vp_settings.concept_checkerboard {
+                    paint_checkerboard(&painter, draw_rect, ui.visuals().dark_mode);
+                }
+                painter.image(
+                    img.texture.id(),
+                    draw_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                response.on_hover_text(format!("{}", img.path.display()));
+            } else if *stage == PipelineStage::GeneratingImage {
+                paint_centered_busy(ui, inner, "Generating A-pose 2D character & RGBA mask...");
+            } else {
+                paint_centered_multiline(
+                    &painter,
+                    inner,
+                    "2D A-pose RGBA concept image\nwill appear here after Stage 1",
+                    egui::FontId::proportional(13.0),
+                    ui.visuals().weak_text_color(),
+                );
+            }
+        });
+    });
+}
+
+/// Renders Viewport 2: Interactive 3D GLB Character Viewer (`egui_model_viewer`).
+pub fn show_model_3d_viewport(
+    ui: &mut egui::Ui,
+    viewer: &mut ModelViewer,
+    stage: &PipelineStage,
+    actions: &mut ViewportActions,
+) {
+    viewport_card_frame(ui).show(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.strong("2. 3D Character (.glb)");
+                if viewer.has_model() {
+                    ui.weak("Interactive");
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if viewer.has_model()
+                        && ui
+                            .small_button("✕")
+                            .on_hover_text("Unload 3D model")
+                            .clicked()
+                    {
+                        actions.clear_glb = true;
+                    }
+                    if ui
+                        .small_button("📂 GLB")
+                        .on_hover_text("Load an existing .glb / .gltf model to preview")
+                        .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("glTF Binary / Scene", &["glb", "gltf"])
+                            .pick_file()
+                    {
+                        actions.load_glb_path = Some(path);
+                    }
+                    if viewer.has_model()
+                        && ui
+                            .small_button("⟲ Reset")
+                            .on_hover_text("Reset orbit camera (or double-click inside viewport)")
+                            .clicked()
+                    {
+                        viewer.reset_camera();
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+
+            let avail = ui.available_size().max(egui::vec2(32.0, 32.0));
+            let (outer_rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+            let painter = ui.painter_at(outer_rect);
+            painter.rect_filled(outer_rect, 6.0, ui.visuals().extreme_bg_color);
+
+            let inner_rect = outer_rect.shrink(2.0);
+            let ModelViewerResponse {
+                model_loaded,
+                error,
+                ..
+            } = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(inner_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                    |ui| {
+                        viewer.set_size(Some(inner_rect.size()));
+                        viewer.show(ui)
+                    },
+                )
+                .inner;
+
+            ui.painter_at(outer_rect).rect_stroke(
+                outer_rect,
+                6.0,
+                ui.visuals().widgets.noninteractive.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+
+            if model_loaded {
+                actions.model_viewer_loaded = true;
+            }
+            if let Some(err) = error {
+                actions.model_viewer_error = Some(err.to_string());
+            }
+
+            if !viewer.has_model() && !viewer.is_loading() && viewer.last_error().is_none() {
+                if *stage == PipelineStage::Generating3D {
+                    paint_centered_busy(
+                        ui,
+                        inner_rect,
+                        "Reconstructing 3D mesh & textures (Hunyuan3D-2)...",
+                    );
+                } else {
+                    paint_centered_multiline(
+                        &ui.painter_at(inner_rect),
+                        inner_rect,
+                        "3D textured character (.glb) will appear here\nLeft-drag: Orbit • Right-drag: Pan • Scroll: Zoom",
+                        egui::FontId::proportional(13.0),
+                        ui.visuals().weak_text_color(),
+                    );
+                }
+            }
+        });
+    });
+}
+
+/// Renders Viewport 3: Packed 2D Character Spritesheet (`1536×768` • `6×3` grid).
+pub fn show_spritesheet_viewport(
+    ui: &mut egui::Ui,
+    asset: Option<&LoadedImageAsset>,
+    meta: &SpritesheetMeta,
+    stage: &PipelineStage,
+    vp_settings: &mut ViewportSettings,
+    actions: &mut ViewportActions,
+) {
+    viewport_card_frame(ui).show(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.strong("3. Generated Spritesheet");
+                if let Some(img) = asset {
+                    ui.weak(format!(
+                        "{}×{} • {}×{} Grid",
+                        img.width,
+                        img.height,
+                        meta.columns,
+                        meta.rows.len()
+                    ));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if asset.is_some()
+                        && ui
+                            .small_button("✕")
+                            .on_hover_text("Clear spritesheet viewport")
+                            .clicked()
+                    {
+                        actions.clear_spritesheet = true;
+                    }
+                    if ui
+                        .small_button("📂 Sheet")
+                        .on_hover_text("Load an existing spritesheet PNG to preview")
+                        .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Spritesheet PNG", &["png"])
+                            .pick_file()
+                    {
+                        actions.load_spritesheet_png = Some(path);
+                    }
+                    if ui
+                        .checkbox(&mut vp_settings.spritesheet_pixel_crisp, "Crisp")
+                        .on_hover_text("Toggle Nearest-Neighbor vs Smooth Linear texture filtering")
+                        .changed()
+                    {
+                        actions.spritesheet_filter_toggled = true;
+                    }
+                    ui.checkbox(&mut vp_settings.spritesheet_show_grid, "Grid");
+                    ui.checkbox(&mut vp_settings.spritesheet_checkerboard, "Checker");
+                });
+            });
+
+            ui.add_space(4.0);
+
+            let avail = ui.available_size().max(egui::vec2(32.0, 32.0));
+            let (canvas_rect, response) = ui.allocate_exact_size(avail, egui::Sense::hover());
+            let painter = ui.painter_at(canvas_rect);
+            painter.rect_filled(canvas_rect, 6.0, ui.visuals().extreme_bg_color);
+            painter.rect_stroke(
+                canvas_rect,
+                6.0,
+                ui.visuals().widgets.noninteractive.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+
+            let inner = canvas_rect.shrink(6.0);
+            if let Some(img) = asset {
+                let draw_rect = fit_aspect_rect(inner, img.width as f32, img.height as f32);
+                if vp_settings.spritesheet_checkerboard {
+                    paint_checkerboard(&painter, draw_rect, ui.visuals().dark_mode);
+                }
+                painter.image(
+                    img.texture.id(),
+                    draw_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+
+                if vp_settings.spritesheet_show_grid {
+                    paint_spritesheet_grid(&painter, draw_rect, meta);
+                }
+                response.on_hover_text(format!("{}", img.path.display()));
+            } else if *stage == PipelineStage::GeneratingSpritesheet {
+                paint_centered_busy(
+                    ui,
+                    inner,
+                    "Auto-rigging & baking spritesheet frames in headless Blender...",
+                );
+            } else {
+                paint_centered_multiline(
+                    &painter,
+                    inner,
+                    "Character spritesheet (Walk • Idle • Jump & Fall) will appear here after Stage 3",
+                    egui::FontId::proportional(13.0),
+                    ui.visuals().weak_text_color(),
+                );
+            }
+        });
+    });
+}
+
+/// Paints centered, word-wrapped multiline text cleanly clipped inside `rect`.
+fn paint_centered_multiline(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    text: &str,
+    font_id: egui::FontId,
+    color: egui::Color32,
+) {
+    if rect.width() < 8.0 || rect.height() < 8.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect);
+    let max_width = (rect.width() - 24.0).max(24.0);
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat {
+            font_id,
+            color,
+            ..Default::default()
+        },
+    );
+    job.halign = egui::Align::Center;
+    job.wrap.max_width = max_width;
+
+    let galley = clipped.layout_job(job);
+    let anchor_pos = rect.center() - egui::Vec2::Y * (galley.size().y * 0.5);
+    clipped.galley(anchor_pos, galley, color);
+}
+
+fn paint_spritesheet_grid(painter: &egui::Painter, rect: egui::Rect, meta: &SpritesheetMeta) {
+    let cols = meta.columns.max(1) as usize;
+    let rows = meta.rows.len().max(1);
+    let cell_w = rect.width() / (cols as f32);
+    let cell_h = rect.height() / (rows as f32);
+    let grid_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(110, 175, 255, 95));
+
+    for c in 1..cols {
+        let x = rect.left() + (c as f32) * cell_w;
+        painter.line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            grid_stroke,
+        );
+    }
+    for r in 1..rows {
+        let y = rect.top() + (r as f32) * cell_h;
+        painter.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            grid_stroke,
+        );
+    }
+    painter.rect_stroke(rect, 0.0, grid_stroke, egui::StrokeKind::Inside);
+
+    for (r_idx, row) in meta.rows.iter().enumerate() {
+        let tag_pos = egui::pos2(rect.left() + 5.0, rect.top() + (r_idx as f32) * cell_h + 4.0);
+        let label = format!("{} ({})", row.name, row.frame_count);
+        let galley = painter.layout_no_wrap(
+            label,
+            egui::FontId::proportional(11.0),
+            egui::Color32::from_rgb(220, 235, 255),
+        );
+        let bg_rect = egui::Rect::from_min_size(tag_pos, galley.size() + egui::vec2(8.0, 4.0));
+        painter.rect_filled(
+            bg_rect,
+            3.0,
+            egui::Color32::from_rgba_unmultiplied(15, 22, 34, 185),
+        );
+        painter.galley(tag_pos + egui::vec2(4.0, 2.0), galley, egui::Color32::WHITE);
+    }
+}
+
+fn paint_centered_busy(ui: &mut egui::Ui, rect: egui::Rect, message: &str) {
+    let spinner_center = rect.center() - egui::vec2(0.0, 16.0);
+    let spinner_rect = egui::Rect::from_center_size(spinner_center, egui::vec2(24.0, 24.0));
+    egui::Spinner::new().paint_at(ui, spinner_rect);
+
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), rect.center().y + 2.0),
+        rect.max,
+    );
+    paint_centered_multiline(
+        &ui.painter_at(rect),
+        text_rect,
+        message,
+        egui::FontId::proportional(13.0),
+        ui.visuals().text_color(),
+    );
+}
+
+fn viewport_card_frame(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::same(8))
+        .corner_radius(8.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fit_aspect_rect_preserves_ratio() {
+        let bounds = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 300.0));
+        // 2:1 wide spritesheet inside 800x300 fits height=300, width=600
+        let fitted = fit_aspect_rect(bounds, 1536.0, 768.0);
+        assert!((fitted.width() - 600.0).abs() < 1e-3);
+        assert!((fitted.height() - 300.0).abs() < 1e-3);
+        assert!((fitted.center().x - 400.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_viewports_remain_within_allocated_bounds() {
+        let ctx = egui::Context::default();
+        let mut viewer = ModelViewer::default();
+        let mut settings = ViewportSettings::default();
+        let mut actions = ViewportActions::default();
+        let meta = SpritesheetMeta::default();
+
+        let target = egui::Rect::from_min_size(egui::pos2(50.0, 40.0), egui::vec2(420.0, 320.0));
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let resp = ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(target)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    show_model_3d_viewport(ui, &mut viewer, &PipelineStage::Idle, &mut actions);
+                },
+            );
+            assert!(
+                resp.response.rect.right() <= target.right() + 1.0,
+                "Viewport overflowed right bound: {:?} vs {:?}",
+                resp.response.rect,
+                target
+            );
+
+            let resp_sheet = ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(target)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    show_spritesheet_viewport(
+                        ui,
+                        None,
+                        &meta,
+                        &PipelineStage::Idle,
+                        &mut settings,
+                        &mut actions,
+                    );
+                },
+            );
+            assert!(resp_sheet.response.rect.right() <= target.right() + 1.0);
+        });
+    }
+}
