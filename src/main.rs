@@ -1,10 +1,5 @@
-mod app;
-mod config;
-mod state;
-mod ui;
-
-use app::AssetGeneratorApp;
 use eframe::{NativeOptions, egui};
+use game_asset_generator::app::AssetGeneratorApp;
 
 fn main() -> eframe::Result {
     let options = NativeOptions {

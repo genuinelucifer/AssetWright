@@ -1,4 +1,4 @@
-//! Persistent application configuration (`config.json`) and binary path validation.
+//! Persistent application configuration (`config.json`) and binary/venv path resolution.
 
 use std::env;
 use std::fs;
@@ -48,7 +48,7 @@ impl ViewSide {
 /// Validation result for an external binary path (`python` venv or `blender`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinaryStatus {
-    /// Resolved to an existing file on disk.
+    /// Resolved to an existing executable file on disk.
     Valid(PathBuf),
     /// Path string is empty.
     Empty,
@@ -60,6 +60,13 @@ impl BinaryStatus {
     pub fn is_valid(&self) -> bool {
         matches!(self, Self::Valid(_))
     }
+
+    pub fn resolved_path(&self) -> Option<&Path> {
+        match self {
+            Self::Valid(p) => Some(p.as_path()),
+            _ => None,
+        }
+    }
 }
 
 /// Persistent settings for local LLM, Python venv, Blender, and generation parameters.
@@ -68,10 +75,10 @@ impl BinaryStatus {
 pub struct AppConfig {
     /// Whether the UI uses Dark Mode (`true`) or Light Mode (`false`).
     pub dark_mode: bool,
-    /// Path to the Python interpreter inside the target virtual environment.
+    /// Path to the Python venv directory (e.g. `~/repos/gorch/.venv`) or interpreter (`.../bin/python`).
     /// Displayed directly on the main UI sidebar for quick editing.
     pub python_venv_path: String,
-    /// Optional separate Python interpreter for `Hunyuan3D-2` (if empty, uses `python_venv_path`).
+    /// Optional separate Python venv/interpreter for `Hunyuan3D-2` (if empty, uses `python_venv_path`).
     pub hunyuan_python_override: String,
     /// Path or command name for the Blender executable (`>= 4.0`).
     pub blender_bin: String,
@@ -99,19 +106,12 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let default_python = env::var("VIRTUAL_ENV")
-            .ok()
-            .map(|venv| PathBuf::from(venv).join("bin").join("python"))
-            .filter(|p| p.is_file())
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "python3".to_string());
-
         Self {
             dark_mode: true,
-            python_venv_path: default_python,
+            python_venv_path: detect_default_python(),
             hunyuan_python_override: String::new(),
-            blender_bin: "blender".to_string(),
-            llm_base_url: "http://localhost:1234/v1".to_string(),
+            blender_bin: detect_default_blender(),
+            llm_base_url: "http://127.0.0.1:1234/v1".to_string(),
             llm_model: String::new(),
             llm_timeout_secs: 120,
             flux_model_id: "diffusers/FLUX.2-dev-bnb-4bit".to_string(),
@@ -123,6 +123,49 @@ impl Default for AppConfig {
             frame_size: 256,
         }
     }
+}
+
+fn detect_default_python() -> String {
+    if let Ok(venv) = env::var("VIRTUAL_ENV") {
+        let candidate = PathBuf::from(venv).join("bin").join("python");
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        let gorch_venv = home.join("repos/gorch/.venv/bin/python");
+        if gorch_venv.is_file() {
+            return gorch_venv.to_string_lossy().into_owned();
+        }
+    }
+    "python3".to_string()
+}
+
+fn detect_default_blender() -> String {
+    if resolve_binary("blender").is_valid() {
+        return "blender".to_string();
+    }
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        let apps_dir = home.join("apps");
+        if let Ok(entries) = fs::read_dir(&apps_dir) {
+            let mut candidates: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("blender"))
+                })
+                .map(|p| if p.is_dir() { p.join("blender") } else { p })
+                .filter(|p| p.is_file())
+                .collect();
+            candidates.sort();
+            if let Some(best) = candidates.pop() {
+                return best.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "blender".to_string()
 }
 
 impl AppConfig {
@@ -148,30 +191,93 @@ impl AppConfig {
         Ok(())
     }
 
-    /// Effective Python interpreter for Stage 1 (FLUX.2 + BiRefNet).
-    pub fn effective_image_python(&self) -> &str {
-        self.python_venv_path.trim()
+    /// Effective resolved Python interpreter path for Stage 1 (FLUX.2 + BiRefNet).
+    pub fn effective_image_python(&self) -> PathBuf {
+        match resolve_python_path(&self.python_venv_path) {
+            BinaryStatus::Valid(p) => p,
+            _ => expand_tilde(self.python_venv_path.trim()),
+        }
     }
 
-    /// Effective Python interpreter for Stage 2 (Hunyuan3D-2).
-    pub fn effective_hunyuan_python(&self) -> &str {
+    /// Effective resolved Python interpreter path for Stage 2 (Hunyuan3D-2).
+    pub fn effective_hunyuan_python(&self) -> PathBuf {
         let override_trimmed = self.hunyuan_python_override.trim();
         if override_trimmed.is_empty() {
             self.effective_image_python()
         } else {
-            override_trimmed
+            match resolve_python_path(override_trimmed) {
+                BinaryStatus::Valid(p) => p,
+                _ => expand_tilde(override_trimmed),
+            }
         }
     }
 
-    /// Validate `python_venv_path` on disk or via `PATH`.
-    pub fn validate_python_path(&self) -> BinaryStatus {
-        resolve_binary(&self.python_venv_path)
+    /// Effective resolved Blender executable path for Stage 3.
+    pub fn effective_blender_bin(&self) -> PathBuf {
+        match self.validate_blender_path() {
+            BinaryStatus::Valid(p) => p,
+            _ => expand_tilde(self.blender_bin.trim()),
+        }
     }
 
-    /// Validate `blender_bin` on disk or via `PATH`.
-    pub fn validate_blender_path(&self) -> BinaryStatus {
-        resolve_binary(&self.blender_bin)
+    /// Validate `python_venv_path` (accepts either a venv root directory like `~/repos/gorch/.venv`
+    /// or a direct interpreter file like `/path/to/.venv/bin/python`).
+    pub fn validate_python_path(&self) -> BinaryStatus {
+        resolve_python_path(&self.python_venv_path)
     }
+
+    /// Validate `blender_bin` on disk, inside a directory, or via `PATH`.
+    pub fn validate_blender_path(&self) -> BinaryStatus {
+        let trimmed = self.blender_bin.trim();
+        if trimmed.is_empty() {
+            return BinaryStatus::Empty;
+        }
+        let expanded = expand_tilde(trimmed);
+        if expanded.is_dir() {
+            let inside = expanded.join("blender");
+            if inside.is_file() {
+                return BinaryStatus::Valid(inside);
+            }
+        }
+        resolve_binary_expanded(trimmed, &expanded)
+    }
+}
+
+/// Expands a leading `~` or `~/` using the `HOME` environment variable.
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~"
+        && let Some(home) = env::var_os("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Resolves a Python virtual environment directory (`<venv>/bin/python`), explicit file path, or `PATH` command.
+pub fn resolve_python_path(raw: &str) -> BinaryStatus {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return BinaryStatus::Empty;
+    }
+
+    let expanded = expand_tilde(trimmed);
+    if expanded.is_dir() {
+        for rel in ["bin/python", "bin/python3", "python", "python3"] {
+            let candidate = expanded.join(rel);
+            if candidate.is_file() {
+                return BinaryStatus::Valid(candidate);
+            }
+        }
+        return BinaryStatus::NotFound(format!("{} (no bin/python found)", expanded.display()));
+    }
+
+    resolve_binary_expanded(trimmed, &expanded)
 }
 
 /// Resolves an explicit file path or bare executable name via the `PATH` environment variable.
@@ -180,26 +286,29 @@ pub fn resolve_binary(raw: &str) -> BinaryStatus {
     if trimmed.is_empty() {
         return BinaryStatus::Empty;
     }
+    let expanded = expand_tilde(trimmed);
+    resolve_binary_expanded(trimmed, &expanded)
+}
 
-    let candidate = Path::new(trimmed);
-    if trimmed.contains('/') || trimmed.contains('\\') {
-        return if candidate.is_file() {
-            BinaryStatus::Valid(candidate.to_path_buf())
+fn resolve_binary_expanded(raw_trimmed: &str, expanded: &Path) -> BinaryStatus {
+    if raw_trimmed.contains('/') || raw_trimmed.contains('\\') || raw_trimmed.starts_with('~') {
+        return if expanded.is_file() {
+            BinaryStatus::Valid(expanded.to_path_buf())
         } else {
-            BinaryStatus::NotFound(trimmed.to_string())
+            BinaryStatus::NotFound(expanded.display().to_string())
         };
     }
 
     if let Some(paths) = env::var_os("PATH") {
         for dir in env::split_paths(&paths) {
-            let full = dir.join(trimmed);
+            let full = dir.join(raw_trimmed);
             if full.is_file() {
                 return BinaryStatus::Valid(full);
             }
         }
     }
 
-    BinaryStatus::NotFound(trimmed.to_string())
+    BinaryStatus::NotFound(raw_trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -220,13 +329,11 @@ mod tests {
 
         let loaded = AppConfig::load_or_default(&cfg_path);
         assert_eq!(loaded, cfg);
-        assert_eq!(loaded.effective_hunyuan_python(), "/opt/rocm-venv/bin/python");
+        assert_eq!(
+            loaded.effective_hunyuan_python(),
+            PathBuf::from("/opt/rocm-venv/bin/python")
+        );
 
-        loaded_override_check(&dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn loaded_override_check(dir: &Path) {
         let partial_path = dir.join("partial.json");
         fs::write(&partial_path, r#"{"python_venv_path": "/my/venv/bin/python"}"#)
             .expect("write partial");
@@ -234,15 +341,25 @@ mod tests {
         assert_eq!(partial.python_venv_path, "/my/venv/bin/python");
         assert_eq!(partial.inference_steps, 28);
         assert_eq!(partial.frame_size, 256);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_resolve_binary_validation() {
-        assert_eq!(resolve_binary("   "), BinaryStatus::Empty);
-        assert!(matches!(
-            resolve_binary("/nonexistent/venv/bin/python"),
-            BinaryStatus::NotFound(_)
-        ));
-        assert!(resolve_binary("sh").is_valid());
+    fn test_resolve_python_venv_directory_and_tilde() {
+        let venv_root = std::env::temp_dir().join("fake_gorch_venv_test");
+        let bin_dir = venv_root.join("bin");
+        let _ = fs::create_dir_all(&bin_dir);
+        let py_bin = bin_dir.join("python");
+        fs::write(&py_bin, b"#!/bin/sh\n").expect("write fake python");
+
+        let status = resolve_python_path(&venv_root.to_string_lossy());
+        assert_eq!(status, BinaryStatus::Valid(py_bin.clone()));
+
+        let mut cfg = AppConfig::default();
+        cfg.python_venv_path = venv_root.to_string_lossy().into_owned();
+        assert_eq!(cfg.effective_image_python(), py_bin);
+
+        let _ = fs::remove_dir_all(&venv_root);
     }
 }

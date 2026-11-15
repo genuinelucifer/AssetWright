@@ -52,6 +52,20 @@ impl AssetGeneratorApp {
         let config_path = PathBuf::from(DEFAULT_CONFIG_FILE);
         let config = AppConfig::load_or_default(&config_path);
         Self::apply_theme(&cc.egui_ctx, config.dark_mode);
+        let model_viewer = ModelViewer::new_optional(cc.wgpu_render_state.as_ref());
+        Self::with_config_and_viewer(config_path, config, model_viewer)
+    }
+
+    /// Creates a headless [`AssetGeneratorApp`] suitable for automated UI & state integration tests.
+    pub fn new_headless(config_path: impl Into<PathBuf>, config: AppConfig) -> Self {
+        Self::with_config_and_viewer(config_path.into(), config, ModelViewer::headless())
+    }
+
+    fn with_config_and_viewer(
+        config_path: PathBuf,
+        config: AppConfig,
+        model_viewer: ModelViewer,
+    ) -> Self {
         let (event_tx, event_rx) = mpsc::channel();
 
         let mut logs = LogBuffer::default();
@@ -63,8 +77,6 @@ impl AssetGeneratorApp {
             LogLevel::Info,
             format!("Python venv path: {}", config.python_venv_path),
         );
-
-        let model_viewer = ModelViewer::new_optional(cc.wgpu_render_state.as_ref());
 
         Self {
             config_path,
@@ -86,6 +98,86 @@ impl AssetGeneratorApp {
             event_tx,
             event_rx,
         }
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub fn config_mut(&mut self) -> &mut AppConfig {
+        &mut self.config
+    }
+
+    pub fn stage(&self) -> &PipelineStage {
+        &self.stage
+    }
+
+    pub fn progress(&self) -> &PipelineProgress {
+        &self.progress
+    }
+
+    pub fn llm_state(&self) -> &LlmConnectionState {
+        &self.llm_state
+    }
+
+    pub fn raw_prompt(&self) -> &str {
+        &self.raw_prompt
+    }
+
+    pub fn set_raw_prompt(&mut self, prompt: impl Into<String>) {
+        self.raw_prompt = prompt.into();
+    }
+
+    pub fn refined_prompt(&self) -> &str {
+        &self.refined_prompt
+    }
+
+    pub fn set_refined_prompt(&mut self, prompt: impl Into<String>) {
+        self.refined_prompt = prompt.into();
+    }
+
+    pub fn has_concept_asset(&self) -> bool {
+        self.concept_asset.is_some()
+    }
+
+    pub fn has_spritesheet_asset(&self) -> bool {
+        self.spritesheet_asset.is_some()
+    }
+
+    pub fn model_viewer(&self) -> &ModelViewer {
+        &self.model_viewer
+    }
+
+    pub fn event_sender(&self) -> Sender<AppEvent> {
+        self.event_tx.clone()
+    }
+
+    /// Renders a full UI frame (draining background events, updating windows, sidebar, and viewports).
+    pub fn render_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.drain_events(&ctx);
+
+        let settings_action =
+            show_settings_window(&ctx, &mut self.settings_open, &mut self.config);
+        if settings_action.theme_changed {
+            Self::apply_theme(&ctx, self.config.dark_mode);
+        }
+        if settings_action.config_changed {
+            self.persist_config();
+        }
+        if settings_action.test_llm_clicked {
+            self.logs.push(
+                LogLevel::Info,
+                format!(
+                    "LLM connection test ({}) will be wired in Phase 2.",
+                    self.config.llm_base_url
+                ),
+            );
+        }
+
+        self.render_top_bar(ui);
+        self.render_left_sidebar(ui);
+        self.render_central_viewports(ui);
     }
 
     fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
@@ -836,30 +928,7 @@ impl AssetGeneratorApp {
 
 impl eframe::App for AssetGeneratorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.drain_events(&ctx);
-
-        let settings_action =
-            show_settings_window(&ctx, &mut self.settings_open, &mut self.config);
-        if settings_action.theme_changed {
-            Self::apply_theme(&ctx, self.config.dark_mode);
-        }
-        if settings_action.config_changed {
-            self.persist_config();
-        }
-        if settings_action.test_llm_clicked {
-            self.logs.push(
-                LogLevel::Info,
-                format!(
-                    "LLM connection test ({}) will be wired in Phase 2.",
-                    self.config.llm_base_url
-                ),
-            );
-        }
-
-        self.render_top_bar(ui);
-        self.render_left_sidebar(ui);
-        self.render_central_viewports(ui);
+        self.render_ui(ui);
     }
 }
 
