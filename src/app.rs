@@ -11,6 +11,10 @@ use egui_model_viewer::ModelViewer;
 
 use crate::config::{AppConfig, DEFAULT_CONFIG_FILE, ViewSide};
 use crate::llm::{LlmClient, LlmClientConfig};
+use crate::pipeline::{
+    MANIFEST_FILENAME, PipelineCancelHandle, PipelineExecutionMode, PipelineJob, PipelineScripts,
+    RunManifest, spawn_pipeline_worker,
+};
 use crate::state::{
     AppEvent, LlmConnectionState, LoadedImageAsset, LogBuffer, LogLevel, PipelineProgress,
     PipelineStage, SpritesheetMeta, StepState, decode_color_image,
@@ -38,14 +42,16 @@ pub struct AssetGeneratorApp {
     console_open: bool,
 
     concept_asset: Option<LoadedImageAsset>,
+    current_glb_path: Option<PathBuf>,
     model_viewer: ModelViewer,
     spritesheet_asset: Option<LoadedImageAsset>,
     spritesheet_meta: SpritesheetMeta,
     viewport_settings: ViewportSettings,
 
+    scripts: PipelineScripts,
+    cancel_handle: PipelineCancelHandle,
     last_run_dir: Option<PathBuf>,
 
-    #[allow(dead_code)]
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
 }
@@ -95,14 +101,29 @@ impl AssetGeneratorApp {
             logs,
             console_open: true,
             concept_asset: None,
+            current_glb_path: None,
             model_viewer,
             spritesheet_asset: None,
             spritesheet_meta: SpritesheetMeta::default(),
             viewport_settings: ViewportSettings::default(),
+            scripts: PipelineScripts::default(),
+            cancel_handle: PipelineCancelHandle::new(),
             last_run_dir: None,
             event_tx,
             event_rx,
         }
+    }
+
+    pub fn set_scripts(&mut self, scripts: PipelineScripts) {
+        self.scripts = scripts;
+    }
+
+    pub fn current_glb_path(&self) -> Option<&Path> {
+        self.current_glb_path.as_deref()
+    }
+
+    pub fn last_run_dir(&self) -> Option<&Path> {
+        self.last_run_dir.as_deref()
     }
 
     pub fn config(&self) -> &AppConfig {
@@ -225,6 +246,148 @@ impl AssetGeneratorApp {
         });
     }
 
+    /// Launches the full 3-stage character generation pipeline (`Stage 1 -> Stage 2 -> Stage 3`).
+    pub fn spawn_full_generation(&mut self, ctx: egui::Context) {
+        if self.stage.is_busy() {
+            return;
+        }
+        if self.refined_prompt.trim().is_empty() {
+            self.refined_prompt = self.raw_prompt.trim().to_string();
+        }
+        if self.refined_prompt.trim().is_empty() {
+            self.logs.push(
+                LogLevel::Warn,
+                "Enter or refine a character prompt before clicking Generate.",
+            );
+            return;
+        }
+
+        self.progress.reset();
+        self.progress.image_2d = StepState::Running;
+        self.stage = PipelineStage::GeneratingImage;
+        self.logs.push(
+            LogLevel::Stage,
+            "Starting full 3-stage character pipeline (FLUX.2 -> Hunyuan3D-2 -> Headless Blender)...",
+        );
+
+        self.launch_pipeline_mode(ctx, PipelineExecutionMode::Full);
+    }
+
+    /// Re-runs Stage 2 (Hunyuan3D-2) + Stage 3 (Blender Spritesheet) from the currently loaded 2D concept image.
+    pub fn spawn_rerun_3d_from_concept(&mut self, ctx: egui::Context) {
+        if self.stage.is_busy() {
+            return;
+        }
+        let Some(concept_png) = self.concept_asset.as_ref().map(|a| a.path.clone()) else {
+            self.logs.push(
+                LogLevel::Warn,
+                "Load or generate a 2D concept image first before re-running 3D reconstruction.",
+            );
+            return;
+        };
+
+        if !matches!(self.progress.image_2d, StepState::Done { .. }) {
+            self.progress.image_2d = StepState::Done { elapsed_secs: 0.0 };
+        }
+        self.progress.model_3d = StepState::Running;
+        self.progress.spritesheet = StepState::Pending;
+        self.stage = PipelineStage::Generating3D;
+        self.logs.push(
+            LogLevel::Stage,
+            format!(
+                "Re-running Stage 2 & Stage 3 from 2D concept '{}'...",
+                concept_png.display()
+            ),
+        );
+
+        let existing_run_dir = self
+            .last_run_dir
+            .clone()
+            .filter(|dir| concept_png.starts_with(dir));
+
+        self.launch_pipeline_mode(
+            ctx,
+            PipelineExecutionMode::FromConceptImage {
+                concept_png,
+                existing_run_dir,
+            },
+        );
+    }
+
+    /// Re-runs Stage 3 (Headless Blender auto-rigging & spritesheet baking) from the current 3D `.glb` mesh.
+    pub fn spawn_rebake_spritesheet_from_3d(&mut self, ctx: egui::Context) {
+        if self.stage.is_busy() {
+            return;
+        }
+        let Some(model_glb) = self.current_glb_path.clone() else {
+            self.logs.push(
+                LogLevel::Warn,
+                "Load or generate a 3D .glb model first before re-baking the spritesheet.",
+            );
+            return;
+        };
+
+        if !matches!(self.progress.model_3d, StepState::Done { .. }) {
+            self.progress.model_3d = StepState::Done { elapsed_secs: 0.0 };
+        }
+        self.progress.spritesheet = StepState::Running;
+        self.stage = PipelineStage::GeneratingSpritesheet;
+        self.logs.push(
+            LogLevel::Stage,
+            format!(
+                "Re-baking Stage 3 spritesheet from '{}' (side={}, {}px)...",
+                model_glb.display(),
+                self.config.view_side.as_cli_str(),
+                self.config.frame_size
+            ),
+        );
+
+        let concept_png = self.concept_asset.as_ref().map(|a| a.path.clone());
+        let existing_run_dir = self
+            .last_run_dir
+            .clone()
+            .filter(|dir| model_glb.starts_with(dir));
+
+        self.launch_pipeline_mode(
+            ctx,
+            PipelineExecutionMode::FromModel3D {
+                model_glb,
+                concept_png,
+                existing_run_dir,
+            },
+        );
+    }
+
+    /// Terminates any currently running Python or Blender subprocess cleanly.
+    pub fn cancel_active_pipeline(&mut self) {
+        if !self.stage.is_busy() {
+            return;
+        }
+        self.logs.push(
+            LogLevel::Warn,
+            "Cancelling active pipeline subprocess...",
+        );
+        self.cancel_handle.cancel();
+    }
+
+    fn launch_pipeline_mode(&mut self, ctx: egui::Context, mode: PipelineExecutionMode) {
+        self.cancel_handle.cancel();
+        let fresh_cancel = PipelineCancelHandle::new();
+        self.cancel_handle = fresh_cancel.clone();
+
+        let job = PipelineJob {
+            raw_prompt: self.raw_prompt.clone(),
+            refined_prompt: self.refined_prompt.clone(),
+            config: self.config.clone(),
+            scripts: self.scripts.clone(),
+            mode,
+        };
+        let tx = self.event_tx.clone();
+        let _ = spawn_pipeline_worker(job, fresh_cancel, tx, move || {
+            ctx.request_repaint();
+        });
+    }
+
     fn build_llm_client_config(&self) -> LlmClientConfig {
         LlmClientConfig {
             base_url: self.config.llm_base_url.clone(),
@@ -324,7 +487,7 @@ impl AssetGeneratorApp {
         }
     }
 
-    fn load_test_run_folder(&mut self, ctx: &egui::Context, dir: &Path) {
+    pub fn load_run_folder(&mut self, ctx: &egui::Context, dir: &Path) {
         let Ok(entries) = fs::read_dir(dir) else {
             self.logs.push(
                 LogLevel::Error,
@@ -333,9 +496,49 @@ impl AssetGeneratorApp {
             return;
         };
 
-        let mut found_concept: Option<PathBuf> = None;
-        let mut found_glb: Option<PathBuf> = None;
-        let mut found_sheet: Option<PathBuf> = None;
+        let manifest_opt = RunManifest::load_from_file(dir.join(MANIFEST_FILENAME)).ok();
+        if let Some(ref m) = manifest_opt {
+            if !m.raw_prompt.is_empty() {
+                self.raw_prompt = m.raw_prompt.clone();
+            }
+            if !m.refined_prompt.is_empty() {
+                self.refined_prompt = m.refined_prompt.clone();
+            }
+            self.config.seed = m.seed;
+            self.config.view_side = m.view_side;
+            self.config.frame_size = m.frame_size;
+            self.progress.image_2d = m
+                .stage1_secs
+                .map(|elapsed_secs| StepState::Done { elapsed_secs })
+                .unwrap_or(StepState::Pending);
+            self.progress.model_3d = m
+                .stage2_secs
+                .map(|elapsed_secs| StepState::Done { elapsed_secs })
+                .unwrap_or(StepState::Pending);
+            self.progress.spritesheet = m
+                .stage3_secs
+                .map(|elapsed_secs| StepState::Done { elapsed_secs })
+                .unwrap_or(StepState::Pending);
+            if m.completed {
+                self.stage = PipelineStage::Completed;
+            }
+        }
+
+        let mut found_concept: Option<PathBuf> = manifest_opt
+            .as_ref()
+            .and_then(|m| m.concept_rgba_png.as_ref())
+            .map(|rel| dir.join(rel))
+            .filter(|p| p.is_file());
+        let mut found_glb: Option<PathBuf> = manifest_opt
+            .as_ref()
+            .and_then(|m| m.model_glb.as_ref())
+            .map(|rel| dir.join(rel))
+            .filter(|p| p.is_file());
+        let mut found_sheet: Option<PathBuf> = manifest_opt
+            .as_ref()
+            .and_then(|m| m.spritesheet_png.as_ref())
+            .map(|rel| dir.join(rel))
+            .filter(|p| p.is_file());
 
         for entry in entries.flatten() {
             let p = entry.path();
@@ -346,11 +549,21 @@ impl AssetGeneratorApp {
                 continue;
             };
             let lower = name.to_ascii_lowercase();
-            if lower.ends_with("_spritesheet.png") || lower == "character_spritesheet.png" {
+            if found_sheet.is_none()
+                && (lower.ends_with("_spritesheet.png") || lower == "character_spritesheet.png")
+            {
                 found_sheet = Some(p);
-            } else if lower.ends_with(".png") {
+            } else if lower == "character_rgba.png" || lower.ends_with("_rgba.png") {
                 found_concept = Some(p);
-            } else if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+            } else if found_concept.is_none()
+                && lower.ends_with(".png")
+                && !lower.ends_with("_raw.png")
+                && lower != "character_raw.png"
+            {
+                found_concept = Some(p);
+            } else if found_glb.is_none()
+                && (lower.ends_with(".glb") || lower.ends_with(".gltf"))
+            {
                 found_glb = Some(p);
             }
         }
@@ -363,6 +576,7 @@ impl AssetGeneratorApp {
                 LogLevel::Info,
                 format!("Loading 3D model into viewport: {}", glb.display()),
             );
+            self.current_glb_path = Some(glb.clone());
             self.model_viewer.load_file(glb);
         }
         if let Some(sheet) = found_sheet {
@@ -429,6 +643,7 @@ impl AssetGeneratorApp {
                         LogLevel::Stage,
                         format!("Loading generated 3D mesh: {}", path.display()),
                     );
+                    self.current_glb_path = Some(path.clone());
                     self.model_viewer.load_file(path);
                 }
                 AppEvent::SpritesheetGenerated {
@@ -461,6 +676,15 @@ impl AssetGeneratorApp {
                         .push(LogLevel::Error, format!("Pipeline error ({stage}): {error}"));
                 }
                 AppEvent::PipelineCancelled => {
+                    if matches!(self.progress.image_2d, StepState::Running) {
+                        self.progress.image_2d = StepState::Pending;
+                    }
+                    if matches!(self.progress.model_3d, StepState::Running) {
+                        self.progress.model_3d = StepState::Pending;
+                    }
+                    if matches!(self.progress.spritesheet, StepState::Running) {
+                        self.progress.spritesheet = StepState::Pending;
+                    }
                     self.stage = PipelineStage::Cancelled;
                     self.logs
                         .push(LogLevel::Warn, "Generation cancelled by user.");
@@ -501,7 +725,7 @@ impl AssetGeneratorApp {
                             .pick_folder()
                     {
                         let ctx = ui.ctx().clone();
-                        self.load_test_run_folder(&ctx, &folder);
+                        self.load_run_folder(&ctx, &folder);
                     }
 
                     ui.separator();
@@ -765,13 +989,8 @@ impl AssetGeneratorApp {
                                 )
                                 .clicked()
                             {
-                                if self.refined_prompt.trim().is_empty() {
-                                    self.refined_prompt = self.raw_prompt.trim().to_string();
-                                }
-                                self.logs.push(
-                                    LogLevel::Info,
-                                    "Pipeline execution (FLUX.2 -> Hunyuan3D -> Blender) will be wired in Phases 3 & 4.",
-                                );
+                                let ctx = ui.ctx().clone();
+                                self.spawn_full_generation(ctx);
                             }
 
                             if ui
@@ -781,9 +1000,42 @@ impl AssetGeneratorApp {
                                 )
                                 .clicked()
                             {
-                                self.logs.push(LogLevel::Warn, "Cancel requested.");
+                                self.cancel_active_pipeline();
                             }
                         });
+
+                        if self.concept_asset.is_some() || self.current_glb_path.is_some() {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !is_busy && self.concept_asset.is_some(),
+                                        egui::Button::new("↻ Re-run 3D + Sheet"),
+                                    )
+                                    .on_hover_text(
+                                        "Reconstruct 3D mesh (Hunyuan3D-2) and bake spritesheet from the current 2D concept image",
+                                    )
+                                    .clicked()
+                                {
+                                    let ctx = ui.ctx().clone();
+                                    self.spawn_rerun_3d_from_concept(ctx);
+                                }
+
+                                if ui
+                                    .add_enabled(
+                                        !is_busy && self.current_glb_path.is_some(),
+                                        egui::Button::new("↻ Re-bake Sheet"),
+                                    )
+                                    .on_hover_text(
+                                        "Re-rig and re-render the spritesheet in headless Blender from the current 3D .glb model",
+                                    )
+                                    .clicked()
+                                {
+                                    let ctx = ui.ctx().clone();
+                                    self.spawn_rebake_spritesheet_from_3d(ctx);
+                                }
+                            });
+                        }
 
                         ui.add_space(10.0);
                         ui.separator();
@@ -970,6 +1222,7 @@ impl AssetGeneratorApp {
             self.load_concept_from_file(ctx, path);
         }
         if actions.clear_glb {
+            self.current_glb_path = None;
             self.model_viewer.clear();
         }
         if let Some(path) = actions.load_glb_path {
@@ -977,6 +1230,7 @@ impl AssetGeneratorApp {
                 LogLevel::Info,
                 format!("Loading 3D model: {}", path.display()),
             );
+            self.current_glb_path = Some(path.clone());
             self.model_viewer.load_file(path);
         }
         if actions.model_viewer_loaded {
@@ -1005,6 +1259,12 @@ impl AssetGeneratorApp {
 impl eframe::App for AssetGeneratorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_ui(ui);
+    }
+}
+
+impl Drop for AssetGeneratorApp {
+    fn drop(&mut self) {
+        self.cancel_handle.cancel();
     }
 }
 

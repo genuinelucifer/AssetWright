@@ -3,5 +3,6 @@
 pub mod app;
 pub mod config;
 pub mod llm;
+pub mod pipeline;
 pub mod state;
 pub mod ui;
