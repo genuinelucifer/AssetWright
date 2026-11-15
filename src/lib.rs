@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod config;
+pub mod diagnostics;
 pub mod llm;
 pub mod pipeline;
 pub mod state;

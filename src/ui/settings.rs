@@ -3,6 +3,7 @@
 use eframe::egui;
 
 use crate::config::{AppConfig, BinaryStatus};
+use crate::diagnostics::{DiagnosticReport, DiagnosticStatus};
 use crate::state::LlmConnectionState;
 
 /// Action triggered inside the Settings window that the parent app should handle.
@@ -11,6 +12,7 @@ pub struct SettingsAction {
     pub config_changed: bool,
     pub theme_changed: bool,
     pub test_llm_clicked: bool,
+    pub run_diagnostics_clicked: bool,
 }
 
 /// Renders the `⚙ Settings` floating window when `open` is `true`.
@@ -19,6 +21,8 @@ pub fn show_settings_window(
     open: &mut bool,
     config: &mut AppConfig,
     llm_state: &LlmConnectionState,
+    diagnostics_running: bool,
+    diagnostics: Option<&DiagnosticReport>,
 ) -> SettingsAction {
     let mut action = SettingsAction::default();
     if !*open {
@@ -281,6 +285,68 @@ pub fn show_settings_window(
                     }
                     ui.end_row();
                 });
+
+            ui.separator();
+
+            // 4. Pre-Flight Environment Diagnostics
+            ui.horizontal(|ui| {
+                ui.heading("Pre-Flight Environment Diagnostics");
+                if ui
+                    .add_enabled(
+                        !diagnostics_running,
+                        egui::Button::new("🩺 Run Diagnostics"),
+                    )
+                    .on_hover_text(
+                        "Check Python venv, PyTorch ROCm/CUDA GPU, ML packages, Blender, scripts, and Local LLM",
+                    )
+                    .clicked()
+                {
+                    action.run_diagnostics_clicked = true;
+                }
+                if diagnostics_running {
+                    ui.add(egui::Spinner::new().size(15.0));
+                    ui.weak("Probing environment...");
+                } else if let Some(rep) = diagnostics {
+                    ui.weak(format!("Checked at {}", rep.checked_at));
+                }
+            });
+
+            if let Some(report) = diagnostics {
+                let dark = ui.visuals().dark_mode;
+                let pass_col = if dark {
+                    egui::Color32::from_rgb(90, 215, 125)
+                } else {
+                    egui::Color32::from_rgb(25, 135, 60)
+                };
+                let warn_col = if dark {
+                    egui::Color32::from_rgb(240, 185, 75)
+                } else {
+                    egui::Color32::from_rgb(180, 110, 10)
+                };
+                let fail_col = if dark {
+                    egui::Color32::from_rgb(245, 95, 95)
+                } else {
+                    egui::Color32::from_rgb(195, 40, 40)
+                };
+
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::same(8))
+                    .corner_radius(6.0)
+                    .show(ui, |ui| {
+                        for item in &report.items {
+                            let (icon, col) = match item.status {
+                                DiagnosticStatus::Pass => ("✓", pass_col),
+                                DiagnosticStatus::Warn => ("⚠", warn_col),
+                                DiagnosticStatus::Fail => ("✗", fail_col),
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(col, icon);
+                                ui.strong(format!("{}:", item.name));
+                                ui.label(&item.detail);
+                            });
+                        }
+                    });
+            }
 
             ui.separator();
             ui.horizontal(|ui| {

@@ -165,6 +165,78 @@ impl RunManifest {
     }
 }
 
+/// Summary entry for the "Recent Runs" selector in the UI.
+#[derive(Debug, Clone)]
+pub struct RecentRunEntry {
+    pub run_id: String,
+    pub run_dir: PathBuf,
+    pub label: String,
+    pub manifest: RunManifest,
+}
+
+/// Scans `output_root` for subdirectories containing a valid `manifest.json`, sorted newest-first.
+pub fn discover_recent_runs(output_root: impl AsRef<Path>) -> Vec<RecentRunEntry> {
+    let root = output_root.as_ref();
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+
+    let mut runs = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let manifest_path = dir.join(MANIFEST_FILENAME);
+        let Ok(manifest) = RunManifest::load_from_file(&manifest_path) else {
+            continue;
+        };
+        let prompt_preview = if !manifest.raw_prompt.trim().is_empty() {
+            manifest.raw_prompt.trim()
+        } else {
+            manifest.refined_prompt.trim()
+        };
+        let short_prompt: String = prompt_preview.chars().take(36).collect();
+        let status_mark = if manifest.completed { "✓" } else { "◐" };
+        let label = if short_prompt.is_empty() {
+            format!("{status_mark} {}", manifest.run_id)
+        } else {
+            format!("{status_mark} {} — {}", manifest.run_id, short_prompt)
+        };
+        runs.push(RecentRunEntry {
+            run_id: manifest.run_id.clone(),
+            run_dir: dir,
+            label,
+            manifest,
+        });
+    }
+
+    runs.sort_by(|a, b| b.run_id.cmp(&a.run_id));
+    runs
+}
+
+/// Opens `dir` in the platform's native desktop file manager without blocking.
+pub fn open_directory_in_file_manager(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        return Err(format!("Directory does not exist: '{}'", dir.display()));
+    }
+    #[cfg(target_os = "macos")]
+    let launcher = "open";
+    #[cfg(target_os = "windows")]
+    let launcher = "explorer";
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let launcher = "xdg-open";
+
+    Command::new(launcher)
+        .arg(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to launch '{launcher}' for '{}': {e}", dir.display()))
+}
+
 /// Shared thread-safe cancellation token that wakes any waiting stage monitor immediately
 /// so active Python / Blender subprocesses are killed without polling delay.
 #[derive(Debug, Clone, Default)]

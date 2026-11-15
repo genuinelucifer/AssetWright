@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
+use crate::diagnostics::DiagnosticReport;
+
 /// Maximum number of log entries retained in memory for the Live Console panel.
 pub const MAX_LOG_ENTRIES: usize = 1_000;
 
@@ -227,6 +229,7 @@ pub enum AppEvent {
         error: String,
     },
     PipelineCancelled,
+    DiagnosticsCompleted(DiagnosticReport),
 }
 
 /// Decodes a PNG/JPEG file on disk into an [`egui::ColorImage`].

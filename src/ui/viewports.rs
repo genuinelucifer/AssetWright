@@ -7,22 +7,58 @@ use egui_model_viewer::{ModelViewer, ModelViewerResponse};
 
 use crate::state::{LoadedImageAsset, PipelineStage, SpritesheetMeta};
 
-/// Persistent UI toggles for the three viewports.
+/// Interactive zoom & pan transform for a 2D asset canvas (Viewport 1 or Viewport 3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Canvas2dTransform {
+    pub zoom: f32,
+    pub pan: egui::Vec2,
+}
+
+impl Default for Canvas2dTransform {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
+        }
+    }
+}
+
+impl Canvas2dTransform {
+    pub fn is_default(&self) -> bool {
+        (self.zoom - 1.0).abs() < 1e-3 && self.pan.length_sq() < 0.5
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Applies zoom around `fitted.center()` followed by `self.pan`.
+    pub fn apply(&self, fitted: egui::Rect) -> egui::Rect {
+        let size = fitted.size() * self.zoom;
+        egui::Rect::from_center_size(fitted.center() + self.pan, size)
+    }
+}
+
+/// Persistent UI toggles and 2D camera state for the three viewports.
 #[derive(Debug, Clone)]
 pub struct ViewportSettings {
     pub concept_checkerboard: bool,
+    pub concept_transform: Canvas2dTransform,
     pub spritesheet_checkerboard: bool,
     pub spritesheet_show_grid: bool,
     pub spritesheet_pixel_crisp: bool,
+    pub spritesheet_transform: Canvas2dTransform,
 }
 
 impl Default for ViewportSettings {
     fn default() -> Self {
         Self {
             concept_checkerboard: true,
+            concept_transform: Canvas2dTransform::default(),
             spritesheet_checkerboard: true,
             spritesheet_show_grid: true,
             spritesheet_pixel_crisp: false,
+            spritesheet_transform: Canvas2dTransform::default(),
         }
     }
 }
@@ -37,6 +73,7 @@ pub struct ViewportActions {
     pub load_spritesheet_png: Option<PathBuf>,
     pub clear_spritesheet: bool,
     pub spritesheet_filter_toggled: bool,
+    pub open_run_folder: bool,
     pub model_viewer_loaded: bool,
     pub model_viewer_error: Option<String>,
 }
@@ -121,6 +158,7 @@ pub fn show_concept_viewport(
                             .clicked()
                     {
                         actions.clear_concept = true;
+                        vp_settings.concept_transform.reset();
                     }
                     if ui
                         .small_button("📂 PNG")
@@ -131,6 +169,21 @@ pub fn show_concept_viewport(
                             .pick_file()
                     {
                         actions.load_concept_png = Some(path);
+                        vp_settings.concept_transform.reset();
+                    }
+                    if asset.is_some() {
+                        let fit_label = if vp_settings.concept_transform.is_default() {
+                            "⟲ Fit".to_string()
+                        } else {
+                            format!("⟲ {:.0}%", vp_settings.concept_transform.zoom * 100.0)
+                        };
+                        if ui
+                            .small_button(fit_label)
+                            .on_hover_text("Reset 2D zoom & pan to fit (or double-click canvas)")
+                            .clicked()
+                        {
+                            vp_settings.concept_transform.reset();
+                        }
                     }
                     ui.checkbox(&mut vp_settings.concept_checkerboard, "Checker");
                 });
@@ -139,29 +192,34 @@ pub fn show_concept_viewport(
             ui.add_space(4.0);
 
             let avail = ui.available_size().max(egui::vec2(32.0, 32.0));
-            let (canvas_rect, response) = ui.allocate_exact_size(avail, egui::Sense::hover());
+            let sense = if asset.is_some() {
+                egui::Sense::click_and_drag()
+            } else {
+                egui::Sense::hover()
+            };
+            let (canvas_rect, response) = ui.allocate_exact_size(avail, sense);
             let painter = ui.painter_at(canvas_rect);
             painter.rect_filled(canvas_rect, 6.0, ui.visuals().extreme_bg_color);
-            painter.rect_stroke(
-                canvas_rect,
-                6.0,
-                ui.visuals().widgets.noninteractive.bg_stroke,
-                egui::StrokeKind::Inside,
-            );
 
             let inner = canvas_rect.shrink(6.0);
             if let Some(img) = asset {
-                let draw_rect = fit_aspect_rect(inner, img.width as f32, img.height as f32);
+                handle_2d_canvas_input(ui, &response, inner, &mut vp_settings.concept_transform);
+                let fitted = fit_aspect_rect(inner, img.width as f32, img.height as f32);
+                let draw_rect = vp_settings.concept_transform.apply(fitted);
+                let clipped = painter.with_clip_rect(inner);
                 if vp_settings.concept_checkerboard {
-                    paint_checkerboard(&painter, draw_rect, ui.visuals().dark_mode);
+                    paint_checkerboard(&clipped, draw_rect.intersect(inner), ui.visuals().dark_mode);
                 }
-                painter.image(
+                clipped.image(
                     img.texture.id(),
                     draw_rect,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
-                response.on_hover_text(format!("{}", img.path.display()));
+                response.on_hover_text(format!(
+                    "{}\nScroll: Zoom • Drag: Pan • Double-click: Fit",
+                    img.path.display()
+                ));
             } else if *stage == PipelineStage::GeneratingImage {
                 paint_centered_busy(ui, inner, "Generating A-pose 2D character & RGBA mask...");
             } else {
@@ -173,6 +231,13 @@ pub fn show_concept_viewport(
                     ui.visuals().weak_text_color(),
                 );
             }
+
+            painter.rect_stroke(
+                canvas_rect,
+                6.0,
+                ui.visuals().widgets.noninteractive.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
         });
     });
 }
@@ -287,6 +352,7 @@ pub fn show_spritesheet_viewport(
     asset: Option<&LoadedImageAsset>,
     meta: &SpritesheetMeta,
     stage: &PipelineStage,
+    has_run_dir: bool,
     vp_settings: &mut ViewportSettings,
     actions: &mut ViewportActions,
 ) {
@@ -312,6 +378,15 @@ pub fn show_spritesheet_viewport(
                             .clicked()
                     {
                         actions.clear_spritesheet = true;
+                        vp_settings.spritesheet_transform.reset();
+                    }
+                    if (has_run_dir || asset.is_some())
+                        && ui
+                            .small_button("📂 Run Dir")
+                            .on_hover_text("Open the current asset run directory in file manager")
+                            .clicked()
+                    {
+                        actions.open_run_folder = true;
                     }
                     if ui
                         .small_button("📂 Sheet")
@@ -322,6 +397,21 @@ pub fn show_spritesheet_viewport(
                             .pick_file()
                     {
                         actions.load_spritesheet_png = Some(path);
+                        vp_settings.spritesheet_transform.reset();
+                    }
+                    if asset.is_some() {
+                        let fit_label = if vp_settings.spritesheet_transform.is_default() {
+                            "⟲ Fit".to_string()
+                        } else {
+                            format!("⟲ {:.0}%", vp_settings.spritesheet_transform.zoom * 100.0)
+                        };
+                        if ui
+                            .small_button(fit_label)
+                            .on_hover_text("Reset spritesheet zoom & pan to fit (or double-click)")
+                            .clicked()
+                        {
+                            vp_settings.spritesheet_transform.reset();
+                        }
                     }
                     if ui
                         .checkbox(&mut vp_settings.spritesheet_pixel_crisp, "Crisp")
@@ -338,23 +428,30 @@ pub fn show_spritesheet_viewport(
             ui.add_space(4.0);
 
             let avail = ui.available_size().max(egui::vec2(32.0, 32.0));
-            let (canvas_rect, response) = ui.allocate_exact_size(avail, egui::Sense::hover());
+            let sense = if asset.is_some() {
+                egui::Sense::click_and_drag()
+            } else {
+                egui::Sense::hover()
+            };
+            let (canvas_rect, response) = ui.allocate_exact_size(avail, sense);
             let painter = ui.painter_at(canvas_rect);
             painter.rect_filled(canvas_rect, 6.0, ui.visuals().extreme_bg_color);
-            painter.rect_stroke(
-                canvas_rect,
-                6.0,
-                ui.visuals().widgets.noninteractive.bg_stroke,
-                egui::StrokeKind::Inside,
-            );
 
             let inner = canvas_rect.shrink(6.0);
             if let Some(img) = asset {
-                let draw_rect = fit_aspect_rect(inner, img.width as f32, img.height as f32);
+                handle_2d_canvas_input(
+                    ui,
+                    &response,
+                    inner,
+                    &mut vp_settings.spritesheet_transform,
+                );
+                let fitted = fit_aspect_rect(inner, img.width as f32, img.height as f32);
+                let draw_rect = vp_settings.spritesheet_transform.apply(fitted);
+                let clipped = painter.with_clip_rect(inner);
                 if vp_settings.spritesheet_checkerboard {
-                    paint_checkerboard(&painter, draw_rect, ui.visuals().dark_mode);
+                    paint_checkerboard(&clipped, draw_rect.intersect(inner), ui.visuals().dark_mode);
                 }
-                painter.image(
+                clipped.image(
                     img.texture.id(),
                     draw_rect,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
@@ -362,9 +459,12 @@ pub fn show_spritesheet_viewport(
                 );
 
                 if vp_settings.spritesheet_show_grid {
-                    paint_spritesheet_grid(&painter, draw_rect, meta);
+                    paint_spritesheet_grid(&clipped, draw_rect, meta);
                 }
-                response.on_hover_text(format!("{}", img.path.display()));
+                response.on_hover_text(format!(
+                    "{}\nScroll: Zoom • Drag: Pan • Double-click: Fit",
+                    img.path.display()
+                ));
             } else if *stage == PipelineStage::GeneratingSpritesheet {
                 paint_centered_busy(
                     ui,
@@ -380,8 +480,57 @@ pub fn show_spritesheet_viewport(
                     ui.visuals().weak_text_color(),
                 );
             }
+
+            painter.rect_stroke(
+                canvas_rect,
+                6.0,
+                ui.visuals().widgets.noninteractive.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
         });
     });
+}
+
+fn handle_2d_canvas_input(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    canvas_inner: egui::Rect,
+    transform: &mut Canvas2dTransform,
+) {
+    if response.double_clicked() {
+        transform.reset();
+        return;
+    }
+    if response.dragged() {
+        transform.pan += response.drag_delta();
+    }
+    if response.hovered() {
+        let (scroll_y, pinch_zoom, pointer_pos) = ui.input(|i| {
+            (
+                i.smooth_scroll_delta.y,
+                i.zoom_delta(),
+                i.pointer.hover_pos(),
+            )
+        });
+        let factor = if (pinch_zoom - 1.0).abs() > 1e-3 {
+            pinch_zoom
+        } else if scroll_y.abs() > 0.1 {
+            (scroll_y * 0.0025).exp()
+        } else {
+            1.0
+        };
+
+        if (factor - 1.0).abs() > 1e-3 {
+            let old_zoom = transform.zoom;
+            let new_zoom = (old_zoom * factor).clamp(0.25, 12.0);
+            let actual_ratio = new_zoom / old_zoom;
+            if let Some(cursor) = pointer_pos {
+                let rel = cursor - (canvas_inner.center() + transform.pan);
+                transform.pan -= rel * (actual_ratio - 1.0);
+            }
+            transform.zoom = new_zoom;
+        }
+    }
 }
 
 /// Paints centered, word-wrapped multiline text cleanly clipped inside `rect`.
@@ -528,6 +677,7 @@ mod tests {
                         None,
                         &meta,
                         &PipelineStage::Idle,
+                        false,
                         &mut settings,
                         &mut actions,
                     );
@@ -535,5 +685,24 @@ mod tests {
             );
             assert!(resp_sheet.response.rect.right() <= target.right() + 1.0);
         });
+    }
+
+    #[test]
+    fn test_canvas_2d_transform_zoom_pan_and_reset() {
+        let base = egui::Rect::from_center_size(egui::pos2(200.0, 150.0), egui::vec2(100.0, 50.0));
+        let mut xf = Canvas2dTransform::default();
+        assert!(xf.is_default());
+
+        xf.zoom = 2.0;
+        xf.pan = egui::vec2(15.0, -10.0);
+        assert!(!xf.is_default());
+        let transformed = xf.apply(base);
+        assert!((transformed.width() - 200.0).abs() < 1e-3);
+        assert!((transformed.height() - 100.0).abs() < 1e-3);
+        assert!((transformed.center().x - 215.0).abs() < 1e-3);
+        assert!((transformed.center().y - 140.0).abs() < 1e-3);
+
+        xf.reset();
+        assert!(xf.is_default());
     }
 }

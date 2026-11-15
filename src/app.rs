@@ -9,11 +9,13 @@ use std::time::Duration;
 use eframe::{CreationContext, egui};
 use egui_model_viewer::ModelViewer;
 
-use crate::config::{AppConfig, DEFAULT_CONFIG_FILE, ViewSide};
+use crate::config::{AppConfig, DEFAULT_CONFIG_FILE, ViewSide, expand_tilde};
+use crate::diagnostics::{DiagnosticReport, run_environment_diagnostics};
 use crate::llm::{LlmClient, LlmClientConfig};
 use crate::pipeline::{
     MANIFEST_FILENAME, PipelineCancelHandle, PipelineExecutionMode, PipelineJob, PipelineScripts,
-    RunManifest, spawn_pipeline_worker,
+    RecentRunEntry, RunManifest, discover_recent_runs, open_directory_in_file_manager,
+    spawn_pipeline_worker,
 };
 use crate::state::{
     AppEvent, LlmConnectionState, LoadedImageAsset, LogBuffer, LogLevel, PipelineProgress,
@@ -51,6 +53,10 @@ pub struct AssetGeneratorApp {
     scripts: PipelineScripts,
     cancel_handle: PipelineCancelHandle,
     last_run_dir: Option<PathBuf>,
+    recent_runs: Vec<RecentRunEntry>,
+
+    diagnostics_running: bool,
+    diagnostics_report: Option<DiagnosticReport>,
 
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
@@ -89,6 +95,8 @@ impl AssetGeneratorApp {
             format!("Python venv path: {}", config.python_venv_path),
         );
 
+        let recent_runs = discover_recent_runs(expand_tilde(&config.output_dir));
+
         Self {
             config_path,
             config,
@@ -109,9 +117,24 @@ impl AssetGeneratorApp {
             scripts: PipelineScripts::default(),
             cancel_handle: PipelineCancelHandle::new(),
             last_run_dir: None,
+            recent_runs,
+            diagnostics_running: false,
+            diagnostics_report: None,
             event_tx,
             event_rx,
         }
+    }
+
+    pub fn recent_runs(&self) -> &[RecentRunEntry] {
+        &self.recent_runs
+    }
+
+    pub fn refresh_recent_runs(&mut self) {
+        self.recent_runs = discover_recent_runs(expand_tilde(&self.config.output_dir));
+    }
+
+    pub fn diagnostics_report(&self) -> Option<&DiagnosticReport> {
+        self.diagnostics_report.as_ref()
     }
 
     pub fn set_scripts(&mut self, scripts: PipelineScripts) {
@@ -188,20 +211,43 @@ impl AssetGeneratorApp {
             &mut self.settings_open,
             &mut self.config,
             &self.llm_state,
+            self.diagnostics_running,
+            self.diagnostics_report.as_ref(),
         );
         if settings_action.theme_changed {
             Self::apply_theme(&ctx, self.config.dark_mode);
         }
         if settings_action.config_changed {
             self.persist_config();
+            self.refresh_recent_runs();
         }
         if settings_action.test_llm_clicked {
-            self.spawn_llm_health_check(ctx);
+            self.spawn_llm_health_check(ctx.clone());
+        }
+        if settings_action.run_diagnostics_clicked {
+            self.spawn_diagnostics(ctx);
         }
 
         self.render_top_bar(ui);
         self.render_left_sidebar(ui);
         self.render_central_viewports(ui);
+    }
+
+    /// Spawns pre-flight environment diagnostics on a background thread.
+    pub fn spawn_diagnostics(&mut self, ctx: egui::Context) {
+        if self.diagnostics_running {
+            return;
+        }
+        self.diagnostics_running = true;
+        let cfg = self.config.clone();
+        let scripts = self.scripts.clone();
+        let tx = self.event_tx.clone();
+
+        thread::spawn(move || {
+            let report = run_environment_diagnostics(&cfg, &scripts, true);
+            let _ = tx.send(AppEvent::DiagnosticsCompleted(report));
+            ctx.request_repaint();
+        });
     }
 
     /// Spawns a non-blocking check against `GET {llm_base_url}/models`.
@@ -427,6 +473,7 @@ impl AssetGeneratorApp {
                         path.display()
                     ),
                 );
+                self.viewport_settings.concept_transform.reset();
                 self.concept_asset = Some(LoadedImageAsset {
                     path,
                     texture,
@@ -474,6 +521,7 @@ impl AssetGeneratorApp {
                         path.display()
                     ),
                 );
+                self.viewport_settings.spritesheet_transform.reset();
                 self.spritesheet_asset = Some(LoadedImageAsset {
                     path,
                     texture,
@@ -661,6 +709,7 @@ impl AssetGeneratorApp {
                         format!("All character assets saved to {}", run_dir.display()),
                     );
                     self.last_run_dir = Some(run_dir);
+                    self.refresh_recent_runs();
                 }
                 AppEvent::PipelineFailed { stage, error } => {
                     match stage.as_str() {
@@ -688,6 +737,19 @@ impl AssetGeneratorApp {
                     self.stage = PipelineStage::Cancelled;
                     self.logs
                         .push(LogLevel::Warn, "Generation cancelled by user.");
+                }
+                AppEvent::DiagnosticsCompleted(report) => {
+                    self.diagnostics_running = false;
+                    self.logs.push(
+                        LogLevel::Info,
+                        format!(
+                            "Environment diagnostics completed: {}/{} passed, {} failed.",
+                            report.pass_count(),
+                            report.items.len(),
+                            report.fail_count()
+                        ),
+                    );
+                    self.diagnostics_report = Some(report);
                 }
             }
         }
@@ -726,6 +788,33 @@ impl AssetGeneratorApp {
                     {
                         let ctx = ui.ctx().clone();
                         self.load_run_folder(&ctx, &folder);
+                    }
+
+                    if !self.recent_runs.is_empty() {
+                        let current_label = self
+                            .last_run_dir
+                            .as_ref()
+                            .and_then(|d| d.file_name().and_then(|s| s.to_str()))
+                            .map(|name| format!("🕘 {name}"))
+                            .unwrap_or_else(|| format!("🕘 Recent ({})", self.recent_runs.len()));
+
+                        let mut picked_run_dir: Option<PathBuf> = None;
+                        egui::ComboBox::from_id_salt("recent_runs_top_combo")
+                            .selected_text(current_label)
+                            .width(195.0)
+                            .show_ui(ui, |ui| {
+                                for run in &self.recent_runs {
+                                    let is_sel = self.last_run_dir.as_deref()
+                                        == Some(run.run_dir.as_path());
+                                    if ui.selectable_label(is_sel, &run.label).clicked() {
+                                        picked_run_dir = Some(run.run_dir.clone());
+                                    }
+                                }
+                            });
+                        if let Some(dir) = picked_run_dir {
+                            let ctx = ui.ctx().clone();
+                            self.load_run_folder(&ctx, &dir);
+                        }
                     }
 
                     ui.separator();
@@ -1203,6 +1292,7 @@ impl AssetGeneratorApp {
                         self.spritesheet_asset.as_ref(),
                         &self.spritesheet_meta,
                         &self.stage,
+                        self.last_run_dir.is_some(),
                         &mut self.viewport_settings,
                         &mut actions,
                     );
@@ -1250,8 +1340,24 @@ impl AssetGeneratorApp {
         if actions.spritesheet_filter_toggled
             && let Some(existing) = self.spritesheet_asset.as_ref().map(|a| a.path.clone())
         {
+            let keep_s_xf = self.viewport_settings.spritesheet_transform;
             let keep_meta = Some(self.spritesheet_meta.clone());
             self.load_spritesheet_from_file(ctx, existing, keep_meta);
+            self.viewport_settings.spritesheet_transform = keep_s_xf;
+        }
+        if actions.open_run_folder {
+            let target_dir = self
+                .last_run_dir
+                .clone()
+                .or_else(|| {
+                    self.spritesheet_asset
+                        .as_ref()
+                        .and_then(|a| a.path.parent().map(Path::to_path_buf))
+                })
+                .unwrap_or_else(|| expand_tilde(&self.config.output_dir));
+            if let Err(err) = open_directory_in_file_manager(&target_dir) {
+                self.logs.push(LogLevel::Warn, err);
+            }
         }
     }
 }
