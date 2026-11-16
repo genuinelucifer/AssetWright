@@ -75,7 +75,7 @@ impl BinaryStatus {
 pub struct AppConfig {
     /// Whether the UI uses Dark Mode (`true`) or Light Mode (`false`).
     pub dark_mode: bool,
-    /// Path to the Python venv directory (e.g. `~/repos/gorch/.venv`) or interpreter (`.../bin/python`).
+    /// Path to the Python venv directory (e.g. `~/.venv`) or interpreter (`.../bin/python`).
     /// Displayed directly on the main UI sidebar for quick editing.
     pub python_venv_path: String,
     /// Optional separate Python venv/interpreter for `Hunyuan3D-2` (if empty, uses `python_venv_path`).
@@ -132,10 +132,14 @@ fn detect_default_python() -> String {
             return candidate.to_string_lossy().into_owned();
         }
     }
+    let local_venv = PathBuf::from(".venv/bin/python");
+    if local_venv.is_file() {
+        return local_venv.to_string_lossy().into_owned();
+    }
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        let gorch_venv = home.join("repos/gorch/.venv/bin/python");
-        if gorch_venv.is_file() {
-            return gorch_venv.to_string_lossy().into_owned();
+        let home_venv = home.join(".venv/bin/python");
+        if home_venv.is_file() {
+            return home_venv.to_string_lossy().into_owned();
         }
     }
     "python3".to_string()
@@ -220,7 +224,7 @@ impl AppConfig {
         }
     }
 
-    /// Validate `python_venv_path` (accepts either a venv root directory like `~/repos/gorch/.venv`
+    /// Validate `python_venv_path` (accepts either a venv root directory like `~/.venv`
     /// or a direct interpreter file like `/path/to/.venv/bin/python`).
     pub fn validate_python_path(&self) -> BinaryStatus {
         resolve_python_path(&self.python_venv_path)
@@ -317,7 +321,7 @@ mod tests {
 
     #[test]
     fn test_config_roundtrip_and_partial_json_defaults() {
-        let dir = std::env::temp_dir().join("game_asset_gen_cfg_test");
+        let dir = std::env::temp_dir().join("assetwright_cfg_test");
         let _ = fs::create_dir_all(&dir);
         let cfg_path = dir.join("config.json");
 
@@ -347,7 +351,7 @@ mod tests {
 
     #[test]
     fn test_resolve_python_venv_directory_and_tilde() {
-        let venv_root = std::env::temp_dir().join("fake_gorch_venv_test");
+        let venv_root = std::env::temp_dir().join("fake_assetwright_venv_test");
         let bin_dir = venv_root.join("bin");
         let _ = fs::create_dir_all(&bin_dir);
         let py_bin = bin_dir.join("python");

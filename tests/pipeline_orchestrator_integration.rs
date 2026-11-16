@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
-use game_asset_generator::app::AssetGeneratorApp;
-use game_asset_generator::config::{AppConfig, ViewSide};
-use game_asset_generator::pipeline::{
+use assetwright::app::AssetWrightApp;
+use assetwright::config::{AppConfig, ViewSide};
+use assetwright::pipeline::{
     CONCEPT_RGBA_FILENAME, MANIFEST_FILENAME, MODEL_GLB_FILENAME, PipelineScripts, RunManifest,
     SPRITESHEET_FILENAME, SPRITESHEET_META_FILENAME,
 };
-use game_asset_generator::state::{PipelineStage, StepState};
+use assetwright::state::{PipelineStage, StepState};
+use eframe::egui;
 
 /// Minimal valid binary glTF 2.0 (`.glb`) containing one triangle mesh so `egui_model_viewer`
 /// parses it cleanly without needing external asset files.
@@ -271,7 +271,7 @@ fn read_count(counter_dir: &Path, name: &str) -> u32 {
         .unwrap_or(0)
 }
 
-fn pump_until_idle(app: &mut AssetGeneratorApp, ctx: &egui::Context, timeout: Duration) {
+fn pump_until_idle(app: &mut AssetWrightApp, ctx: &egui::Context, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -290,7 +290,7 @@ fn pump_until_idle(app: &mut AssetGeneratorApp, ctx: &egui::Context, timeout: Du
 
 #[test]
 fn integration_full_pipeline_and_stage_reruns_update_viewports_and_manifest() {
-    let base_dir = std::env::temp_dir().join("gag_phase4_full_and_reruns");
+    let base_dir = std::env::temp_dir().join("assetwright_phase4_full_and_reruns");
     let _ = fs::remove_dir_all(&base_dir);
     fs::create_dir_all(&base_dir).unwrap();
 
@@ -305,7 +305,7 @@ fn integration_full_pipeline_and_stage_reruns_update_viewports_and_manifest() {
     cfg.frame_size = 64;
 
     let cfg_path = base_dir.join("config.json");
-    let mut app = AssetGeneratorApp::new_headless(&cfg_path, cfg);
+    let mut app = AssetWrightApp::new_headless(&cfg_path, cfg);
     app.set_scripts(mock_env.scripts.clone());
     app.set_raw_prompt("Armored Monkey Warrior");
     app.set_refined_prompt("cute stylized monkey warrior in gold mukut crown, empty open hands");
@@ -373,7 +373,7 @@ fn integration_full_pipeline_and_stage_reruns_update_viewports_and_manifest() {
 
 #[test]
 fn integration_cancel_mid_stage_kills_child_immediately() {
-    let base_dir = std::env::temp_dir().join("gag_phase4_cancel_test");
+    let base_dir = std::env::temp_dir().join("assetwright_phase4_cancel_test");
     let _ = fs::remove_dir_all(&base_dir);
     fs::create_dir_all(&base_dir).unwrap();
 
@@ -385,7 +385,7 @@ fn integration_cancel_mid_stage_kills_child_immediately() {
     cfg.output_dir = base_dir.join("out").to_string_lossy().into_owned();
 
     let cfg_path = base_dir.join("config.json");
-    let mut app = AssetGeneratorApp::new_headless(&cfg_path, cfg);
+    let mut app = AssetWrightApp::new_headless(&cfg_path, cfg);
     app.set_scripts(mock_env.scripts);
     app.set_raw_prompt("slow sleeping dragon");
 

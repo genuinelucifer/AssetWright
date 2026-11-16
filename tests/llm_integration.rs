@@ -1,16 +1,16 @@
 //! Phase 2 integration tests: OpenAI-compatible `LlmClient`, embedding-model filtering,
-//! reasoning `<think>` sanitization, `AssetGeneratorApp` async refinement flow, and live LM Studio verification.
+//! reasoning `<think>` sanitization, `AssetWrightApp` async refinement flow, and live LM Studio verification.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use assetwright::app::AssetWrightApp;
+use assetwright::config::AppConfig;
+use assetwright::llm::{LlmClient, LlmClientConfig};
+use assetwright::state::PipelineStage;
 use eframe::egui;
-use game_asset_generator::app::AssetGeneratorApp;
-use game_asset_generator::config::AppConfig;
-use game_asset_generator::llm::{LlmClient, LlmClientConfig};
-use game_asset_generator::state::PipelineStage;
 
 /// Spawns a minimal multi-request mock OpenAI-compatible HTTP server on an ephemeral localhost port.
 fn spawn_mock_llm_server(expected_requests: usize) -> String {
@@ -122,11 +122,11 @@ fn integration_llm_client_filters_embeddings_and_refines_prompt() {
 #[test]
 fn integration_app_async_refine_populates_editable_textbox() {
     let base_url = spawn_mock_llm_server(2);
-    let cfg_path = std::env::temp_dir().join("gag_phase2_app_cfg.json");
+    let cfg_path = std::env::temp_dir().join("assetwright_phase2_app_cfg.json");
     let mut cfg = AppConfig::default();
     cfg.llm_base_url = base_url;
 
-    let mut app = AssetGeneratorApp::new_headless(&cfg_path, cfg);
+    let mut app = AssetWrightApp::new_headless(&cfg_path, cfg);
     app.set_raw_prompt("cyber samurai frog");
 
     let ctx = egui::Context::default();

@@ -239,14 +239,14 @@ pub fn show_settings_window(
 
             ui.separator();
 
-            // 3. Model & Rendering Parameters (Strix Halo >= 96 GB VRAM friendly)
+            // 3. Model & Rendering Parameters
             ui.heading("Model & Spritesheet Parameters");
             egui::Grid::new("settings_model_grid")
                 .num_columns(2)
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
                     ui.label("FLUX Model ID:").on_hover_text(
-                        "Default: diffusers/FLUX.2-dev-bnb-4bit (or full bf16 black-forest-labs/FLUX.2-dev on 96GB+ Strix Halo)",
+                        "Default: diffusers/FLUX.2-dev-bnb-4bit (or full bf16 black-forest-labs/FLUX.2-dev on high-VRAM GPUs)",
                     );
                     if ui
                         .add(

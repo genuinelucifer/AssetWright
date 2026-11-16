@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn test_decode_color_image_valid_png() {
-        let tmp = std::env::temp_dir().join("test_asset_gen_rgba.png");
+        let tmp = std::env::temp_dir().join("test_assetwright_rgba.png");
         let mut buf = image::RgbaImage::new(4, 4);
         buf.put_pixel(1, 2, image::Rgba([255, 128, 64, 200]));
         buf.save(&tmp).expect("save test png");

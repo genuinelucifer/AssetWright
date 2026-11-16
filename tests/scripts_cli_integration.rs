@@ -6,8 +6,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use game_asset_generator::config::{AppConfig, BinaryStatus};
-use game_asset_generator::state::{SpritesheetMeta, decode_color_image};
+use assetwright::config::{AppConfig, BinaryStatus};
+use assetwright::state::{SpritesheetMeta, decode_color_image};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -89,7 +89,7 @@ fn integration_python_scripts_cli_help_and_validation() {
         .arg(&h3d_script)
         .args([
             "--input",
-            "/tmp/definitely_nonexistent_gag_input_rgba.png",
+            "/tmp/definitely_nonexistent_assetwright_input_rgba.png",
             "--output",
             "/tmp/unused_out.glb",
         ])
@@ -114,7 +114,7 @@ fn integration_headless_blender_rig_and_spritesheet_baking() {
         return;
     };
 
-    let tmp_dir = std::env::temp_dir().join("gag_phase3_blender_test");
+    let tmp_dir = std::env::temp_dir().join("assetwright_phase3_blender_test");
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).expect("create temp test dir");
 

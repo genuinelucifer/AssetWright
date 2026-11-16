@@ -28,7 +28,7 @@ use crate::ui::viewports::{
 };
 
 /// Main desktop application state.
-pub struct AssetGeneratorApp {
+pub struct AssetWrightApp {
     config_path: PathBuf,
     config: AppConfig,
     settings_open: bool,
@@ -62,7 +62,7 @@ pub struct AssetGeneratorApp {
     event_rx: Receiver<AppEvent>,
 }
 
-impl AssetGeneratorApp {
+impl AssetWrightApp {
     pub fn new(cc: &CreationContext<'_>) -> Self {
         let config_path = PathBuf::from(DEFAULT_CONFIG_FILE);
         let config = AppConfig::load_or_default(&config_path);
@@ -73,7 +73,7 @@ impl AssetGeneratorApp {
         app
     }
 
-    /// Creates a headless [`AssetGeneratorApp`] suitable for automated UI & state integration tests.
+    /// Creates a headless [`AssetWrightApp`] suitable for automated UI & state integration tests.
     pub fn new_headless(config_path: impl Into<PathBuf>, config: AppConfig) -> Self {
         Self::with_config_and_viewer(config_path.into(), config, ModelViewer::headless())
     }
@@ -86,10 +86,7 @@ impl AssetGeneratorApp {
         let (event_tx, event_rx) = mpsc::channel();
 
         let mut logs = LogBuffer::default();
-        logs.push(
-            LogLevel::Info,
-            "Initialized AI Game Asset Generator v0.1 (Target: Strix Halo >= 96 GB VRAM).",
-        );
+        logs.push(LogLevel::Info, "Initialized AssetWright v0.1.");
         logs.push(
             LogLevel::Info,
             format!("Python venv path: {}", config.python_venv_path),
@@ -759,7 +756,7 @@ impl AssetGeneratorApp {
         egui::Panel::top("top_header_bar").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.heading("🎮 AI Game Asset Generator");
+                ui.heading("🎮 AssetWright");
                 ui.weak("v0.1 • Main Character Spritesheet");
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1362,13 +1359,13 @@ impl AssetGeneratorApp {
     }
 }
 
-impl eframe::App for AssetGeneratorApp {
+impl eframe::App for AssetWrightApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_ui(ui);
     }
 }
 
-impl Drop for AssetGeneratorApp {
+impl Drop for AssetWrightApp {
     fn drop(&mut self) {
         self.cancel_handle.cancel();
     }

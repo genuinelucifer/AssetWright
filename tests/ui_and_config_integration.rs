@@ -1,19 +1,19 @@
 //! Integration tests for Phase 1: configuration, venv directory/tilde resolution,
-//! and headless `AssetGeneratorApp` UI + progressive viewport event transitions.
+//! and headless `AssetWrightApp` UI + progressive viewport event transitions.
 
 use std::fs;
 use std::path::PathBuf;
 
-use eframe::egui;
-use game_asset_generator::app::AssetGeneratorApp;
-use game_asset_generator::config::{AppConfig, BinaryStatus, ViewSide};
-use game_asset_generator::state::{
+use assetwright::app::AssetWrightApp;
+use assetwright::config::{AppConfig, BinaryStatus, ViewSide};
+use assetwright::state::{
     AppEvent, LlmConnectionState, PipelineStage, SpritesheetMeta, StepState,
 };
+use eframe::egui;
 
 #[test]
 fn integration_config_venv_resolution_and_persistence() {
-    let base_dir = std::env::temp_dir().join("gag_phase1_int_cfg");
+    let base_dir = std::env::temp_dir().join("assetwright_phase1_int_cfg");
     let _ = fs::remove_dir_all(&base_dir);
     let venv_bin = base_dir.join("custom_venv").join("bin");
     fs::create_dir_all(&venv_bin).expect("create fake venv");
@@ -22,7 +22,7 @@ fn integration_config_venv_resolution_and_persistence() {
 
     let cfg_file = base_dir.join("config.json");
     let mut cfg = AppConfig::default();
-    // Pass the venv directory itself (like `~/repos/gorch/.venv`) rather than `.../bin/python`
+    // Pass the venv directory itself (like `~/.venv`) rather than `.../bin/python`
     cfg.python_venv_path = base_dir.join("custom_venv").to_string_lossy().into_owned();
     cfg.dark_mode = false;
     cfg.seed = 9001;
@@ -45,7 +45,7 @@ fn integration_config_venv_resolution_and_persistence() {
 
 #[test]
 fn integration_headless_app_progressive_events_and_theme_frames() {
-    let base_dir = std::env::temp_dir().join("gag_phase1_int_app");
+    let base_dir = std::env::temp_dir().join("assetwright_phase1_int_app");
     let _ = fs::remove_dir_all(&base_dir);
     fs::create_dir_all(&base_dir).expect("create temp run dir");
 
@@ -61,7 +61,7 @@ fn integration_headless_app_progressive_events_and_theme_frames() {
         .expect("save sheet png");
 
     let cfg_path = base_dir.join("config.json");
-    let mut app = AssetGeneratorApp::new_headless(&cfg_path, AppConfig::default());
+    let mut app = AssetWrightApp::new_headless(&cfg_path, AppConfig::default());
     let tx = app.event_sender();
     let ctx = egui::Context::default();
 

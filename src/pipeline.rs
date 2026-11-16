@@ -1102,7 +1102,7 @@ mod tests {
 
     #[test]
     fn test_run_manifest_roundtrip() {
-        let tmp = std::env::temp_dir().join("gag_manifest_unit_test");
+        let tmp = std::env::temp_dir().join("assetwright_manifest_unit_test");
         let _ = fs::remove_dir_all(&tmp);
         let cfg = AppConfig::default();
         let mut m = RunManifest::new(

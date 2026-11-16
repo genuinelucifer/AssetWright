@@ -1,4 +1,4 @@
-//! Library crate for `game_asset_generator`, exposing core state, UI, LLM, and pipeline modules.
+//! Library crate for `assetwright`, exposing core state, UI, LLM, and pipeline modules.
 
 pub mod app;
 pub mod config;

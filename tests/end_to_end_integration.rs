@@ -1,6 +1,6 @@
 //! Phase 5 end-to-end integration tests:
 //! 1. Pre-flight environment diagnostics (`src/diagnostics.rs`) + Settings UI integration.
-//! 2. Live Strix Halo host verification (`gorch/.venv` PyTorch ROCm GPU + `diffusers` + `hy3dgen` + Blender 5.2 + LM Studio).
+//! 2. Optional live host GPU/ML environment verification (PyTorch CUDA/ROCm + `diffusers` + `hy3dgen` + Blender + Local LLM).
 //! 3. Complete v0.1 user workflow:
 //!    `Raw Prompt -> Local LLM Refine -> User Edit -> Stage 1 (2D RGBA) -> Stage 2 (3D .glb) -> Stage 3 (Headless Blender Spritesheet) -> Recent Runs Discovery & Full State Reload`.
 
@@ -12,12 +12,12 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use assetwright::app::AssetWrightApp;
+use assetwright::config::{AppConfig, BinaryStatus, ViewSide};
+use assetwright::diagnostics::{DiagnosticStatus, run_environment_diagnostics};
+use assetwright::pipeline::{PipelineScripts, discover_recent_runs};
+use assetwright::state::PipelineStage;
 use eframe::egui;
-use game_asset_generator::app::AssetGeneratorApp;
-use game_asset_generator::config::{AppConfig, BinaryStatus, ViewSide};
-use game_asset_generator::diagnostics::{DiagnosticStatus, run_environment_diagnostics};
-use game_asset_generator::pipeline::{PipelineScripts, discover_recent_runs};
-use game_asset_generator::state::PipelineStage;
 
 fn spawn_single_refine_mock_llm() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock llm");
@@ -67,7 +67,7 @@ fn create_fake_blender_version_bin(dir: &Path) -> PathBuf {
 
 #[test]
 fn integration_environment_diagnostics_and_async_ui_reporting() {
-    let tmp = std::env::temp_dir().join("gag_phase5_diag_test");
+    let tmp = std::env::temp_dir().join("assetwright_phase5_diag_test");
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
 
@@ -95,8 +95,8 @@ fn integration_environment_diagnostics_and_async_ui_reporting() {
     assert!(!bad_report.is_ready_for_generation());
     assert!(bad_report.fail_count() >= 1);
 
-    // Async UI reporting via `AssetGeneratorApp::spawn_diagnostics`
-    let mut app = AssetGeneratorApp::new_headless(tmp.join("config.json"), valid_cfg);
+    // Async UI reporting via `AssetWrightApp::spawn_diagnostics`
+    let mut app = AssetWrightApp::new_headless(tmp.join("config.json"), valid_cfg);
     let ctx = egui::Context::default();
     app.spawn_diagnostics(ctx.clone());
 
@@ -116,50 +116,47 @@ fn integration_environment_diagnostics_and_async_ui_reporting() {
 }
 
 #[test]
-fn integration_live_host_diagnostics_strix_halo_rocm_and_blender() {
+fn integration_live_host_diagnostics_gpu_and_blender_if_installed() {
     let default_cfg = AppConfig::default();
     let BinaryStatus::Valid(ref py_bin) = default_cfg.validate_python_path() else {
-        eprintln!("Skipping live Strix Halo venv diagnostics check inside isolated sandbox.");
+        eprintln!("Skipping optional live Python venv diagnostics check.");
         return;
     };
     let BinaryStatus::Valid(_) = default_cfg.validate_blender_path() else {
-        eprintln!("Skipping live Blender diagnostics check inside isolated sandbox.");
+        eprintln!("Skipping optional live Blender diagnostics check.");
         return;
     };
-    if !py_bin.to_string_lossy().contains("gorch") {
-        eprintln!(
-            "Skipping live Strix Halo ML package check (active python is '{}', not gorch/.venv).",
-            py_bin.display()
-        );
-        return;
-    }
 
     let report = run_environment_diagnostics(&default_cfg, &PipelineScripts::default(), true);
-    for item in &report.items {
-        println!("[DIAG {:?}] {}: {}", item.status, item.name, item.detail);
-    }
-    assert!(
-        report.is_ready_for_generation(),
-        "Host Strix Halo environment had unexpected failures: {:?}",
-        report.items
-    );
-
     let ml_item = report
         .items
         .iter()
         .find(|i| i.name == "Python ML & GPU")
         .expect("Python ML & GPU diagnostic item");
-    assert_eq!(
-        ml_item.status,
-        DiagnosticStatus::Pass,
-        "Expected ROCm GPU + torch/diffusers/transformers/hy3dgen Pass, got: {:?}",
-        ml_item
+
+    if ml_item.status == DiagnosticStatus::Fail
+        && ml_item.detail.starts_with("Missing packages in venv:")
+    {
+        eprintln!(
+            "Skipping optional live ML GPU check (ML packages not installed in '{}').",
+            py_bin.display()
+        );
+        return;
+    }
+
+    for item in &report.items {
+        println!("[DIAG {:?}] {}: {}", item.status, item.name, item.detail);
+    }
+    assert!(
+        report.is_ready_for_generation(),
+        "Host environment had unexpected failures: {:?}",
+        report.items
     );
 }
 
 #[test]
 fn integration_end_to_end_refine_edit_generate_and_recent_runs_reload() {
-    let tmp = std::env::temp_dir().join("gag_phase5_e2e_workflow");
+    let tmp = std::env::temp_dir().join("assetwright_phase5_e2e_workflow");
     let _ = fs::remove_dir_all(&tmp);
     let shims_dir = tmp.join("shims");
     let out_dir = tmp.join("generated_assets");
@@ -254,7 +251,7 @@ sys.exit(subprocess.call([r"{blender}", "-b", "--python-expr", expr]))
             PipelineScripts::default().blender_to_spritesheet,
         )
     } else {
-        // Sandbox fallback where `/home/lucifer/apps/blender*` is outside sandbox mount
+        // Headless fallback when no local Blender executable is installed
         fs::write(
             &stage2_py,
             r#"#!/usr/bin/env python3
@@ -328,7 +325,7 @@ pathlib.Path(a.meta).write_text(json.dumps({"frame_width": a.frame_size, "frame_
     cfg.view_side = ViewSide::Left;
     cfg.frame_size = 64;
 
-    let mut app = AssetGeneratorApp::new_headless(tmp.join("config.json"), cfg.clone());
+    let mut app = AssetWrightApp::new_headless(tmp.join("config.json"), cfg.clone());
     app.set_scripts(PipelineScripts {
         image_creator: stage1_py,
         image_to_3d: stage2_py,
@@ -371,13 +368,13 @@ pathlib.Path(a.meta).write_text(json.dumps({"frame_width": a.frame_size, "frame_
     assert!(app.has_spritesheet_asset());
     assert_eq!(app.recent_runs().len(), 1);
 
-    // Step 4: Verify `discover_recent_runs` and reload into a fresh `AssetGeneratorApp`
+    // Step 4: Verify `discover_recent_runs` and reload into a fresh `AssetWrightApp`
     let discovered = discover_recent_runs(&out_dir);
     assert_eq!(discovered.len(), 1);
     assert!(discovered[0].manifest.completed);
     assert_eq!(discovered[0].manifest.refined_prompt, edited_prompt);
 
-    let mut fresh_app = AssetGeneratorApp::new_headless(tmp.join("config2.json"), cfg);
+    let mut fresh_app = AssetWrightApp::new_headless(tmp.join("config2.json"), cfg);
     assert_eq!(fresh_app.recent_runs().len(), 1);
     let reload_dir = fresh_app.recent_runs()[0].run_dir.clone();
 

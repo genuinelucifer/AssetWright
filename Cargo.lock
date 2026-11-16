@@ -112,6 +112,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "assetwright"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "eframe",
+ "egui_model_viewer",
+ "image",
+ "reqwest",
+ "rfd",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -880,21 +895,6 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
-]
-
-[[package]]
-name = "game_asset_generator"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "eframe",
- "egui_model_viewer",
- "image",
- "reqwest",
- "rfd",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]

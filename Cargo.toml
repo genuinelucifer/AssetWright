@@ -1,9 +1,9 @@
 [package]
-name = "game_asset_generator"
+name = "assetwright"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
-description = "Local AI 2D/3D game character & spritesheet generator built with egui and wgpu"
+description = "AssetWright — Local-first AI 2D/3D game asset and spritesheet studio built with egui and wgpu"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
