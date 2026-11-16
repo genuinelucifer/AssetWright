@@ -17,6 +17,7 @@ use crate::pipeline::{
     PipelineJob, PipelineScripts, RecentRunEntry, RunManifest, discover_recent_runs,
     open_directory_in_file_manager, spawn_pipeline_worker,
 };
+use crate::progress::ProgressMetrics;
 use crate::project::{ProjectError, ProjectWorkspace};
 use crate::state::{
     AppEvent, LlmConnectionState, LoadedImageAsset, LogBuffer, LogLevel, PipelineProgress,
@@ -40,6 +41,7 @@ pub struct AssetWrightApp {
 
     raw_prompt: String,
     refined_prompt: String,
+    llm_thinking_chars: usize,
 
     stage: PipelineStage,
     progress: PipelineProgress,
@@ -111,6 +113,7 @@ impl AssetWrightApp {
             settings_open: false,
             raw_prompt: String::new(),
             refined_prompt: String::new(),
+            llm_thinking_chars: 0,
             stage: PipelineStage::Idle,
             progress: PipelineProgress::default(),
             llm_state: LlmConnectionState::NotChecked,
@@ -643,13 +646,14 @@ impl AssetWrightApp {
         });
     }
 
-    /// Spawns a background worker to refine `self.raw_prompt` via the local LLM.
+    /// Spawns a background worker to refine `self.raw_prompt` via the local LLM (SSE streaming).
     pub fn spawn_prompt_refinement(&mut self, ctx: egui::Context) {
         let raw = self.raw_prompt.trim().to_string();
         if raw.is_empty() || self.stage.is_busy() {
             return;
         }
         self.stage = PipelineStage::RefiningPrompt;
+        self.llm_thinking_chars = 0;
         self.logs.push(
             LogLevel::Stage,
             format!(
@@ -662,8 +666,15 @@ impl AssetWrightApp {
         let tx = self.event_tx.clone();
 
         thread::spawn(move || {
+            let tx_stream = tx.clone();
+            let ctx_stream = ctx.clone();
             let outcome = LlmClient::new(llm_cfg)
-                .and_then(|client| client.refine_character_prompt(&raw))
+                .and_then(|client| {
+                    client.refine_character_prompt_streaming(&raw, move |upd| {
+                        let _ = tx_stream.send(AppEvent::PromptRefineStream(upd));
+                        ctx_stream.request_repaint();
+                    })
+                })
                 .map_err(|e| e.to_string());
             let _ = tx.send(AppEvent::PromptRefined(outcome));
             ctx.request_repaint();
@@ -1049,21 +1060,30 @@ impl AssetWrightApp {
                         self.llm_state = LlmConnectionState::Offline(err);
                     }
                 },
+                AppEvent::PromptRefineStream(upd) => {
+                    self.llm_thinking_chars = upd.thinking_chars;
+                    if !upd.preview_text.is_empty() {
+                        self.refined_prompt = upd.preview_text;
+                    }
+                }
                 AppEvent::PromptRefined(res) => match res {
                     Ok(refined) => {
                         self.refined_prompt = refined;
+                        self.llm_thinking_chars = 0;
                         self.stage = PipelineStage::Idle;
                         self.sync_ui_to_active_project_asset_and_save();
                         self.logs
                             .push(LogLevel::Stage, "Prompt refined successfully.");
                     }
                     Err(err) => {
+                        self.llm_thinking_chars = 0;
                         self.stage = PipelineStage::Failed(err.clone());
                         self.logs
                             .push(LogLevel::Error, format!("Prompt refinement failed: {err}"));
                     }
                 },
                 AppEvent::StageStarted(next_stage) => {
+                    self.progress.active_subprogress = None;
                     match next_stage {
                         PipelineStage::GeneratingImage => {
                             self.progress.image_2d = StepState::Running;
@@ -1078,12 +1098,17 @@ impl AssetWrightApp {
                     }
                     self.stage = next_stage;
                 }
+                AppEvent::StageProgress(metrics) => {
+                    self.progress.active_subprogress = Some(metrics);
+                }
                 AppEvent::ImageGenerated { path, elapsed_secs } => {
+                    self.progress.active_subprogress = None;
                     self.progress.image_2d = StepState::Done { elapsed_secs };
                     self.record_project_stage1_output(&path, elapsed_secs);
                     self.load_concept_from_file(ctx, path);
                 }
                 AppEvent::Model3DGenerated { path, elapsed_secs } => {
+                    self.progress.active_subprogress = None;
                     self.progress.model_3d = StepState::Done { elapsed_secs };
                     self.record_project_stage2_output(&path, elapsed_secs);
                     self.logs.push(
@@ -1098,6 +1123,7 @@ impl AssetWrightApp {
                     meta,
                     elapsed_secs,
                 } => {
+                    self.progress.active_subprogress = None;
                     self.progress.spritesheet = StepState::Done { elapsed_secs };
                     self.record_project_stage3_output(&path, meta.clone(), elapsed_secs);
                     self.load_spritesheet_from_file(ctx, path, meta);
@@ -1547,6 +1573,9 @@ impl AssetWrightApp {
 
                             if self.stage == PipelineStage::RefiningPrompt {
                                 ui.add(egui::Spinner::new().size(15.0));
+                                if self.llm_thinking_chars > 0 {
+                                    ui.weak(format!("🧠 {} chars", self.llm_thinking_chars));
+                                }
                             }
 
                             if ui
@@ -1710,12 +1739,24 @@ impl AssetWrightApp {
                             ui.weak(self.stage.label());
                         });
                         ui.add_space(4.0);
-                        render_step_row(ui, "1. 2D Concept (FLUX.2 + BiRefNet)", &self.progress.image_2d);
-                        render_step_row(ui, "2. 3D Character (Hunyuan3D-2)", &self.progress.model_3d);
+                        let sub = self.progress.active_subprogress.as_ref();
+                        render_step_row(
+                            ui,
+                            "1. 2D Concept (FLUX.2 + BiRefNet)",
+                            &self.progress.image_2d,
+                            sub,
+                        );
+                        render_step_row(
+                            ui,
+                            "2. 3D Character (Hunyuan3D-2)",
+                            &self.progress.model_3d,
+                            sub,
+                        );
                         render_step_row(
                             ui,
                             "3. Auto-Rig & Spritesheet (Blender)",
                             &self.progress.spritesheet,
+                            sub,
                         );
 
                         if let PipelineStage::Failed(ref err) = self.stage {
@@ -1947,7 +1988,12 @@ impl Drop for AssetWrightApp {
     }
 }
 
-fn render_step_row(ui: &mut egui::Ui, title: &str, state: &StepState) {
+fn render_step_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    state: &StepState,
+    active_subprogress: Option<&ProgressMetrics>,
+) {
     let dark = ui.visuals().dark_mode;
     let ok_col = if dark {
         egui::Color32::from_rgb(90, 215, 125)
@@ -1980,4 +2026,15 @@ fn render_step_row(ui: &mut egui::Ui, title: &str, state: &StepState) {
             }
         }
     });
+    if matches!(state, StepState::Running)
+        && let Some(metrics) = active_subprogress
+    {
+        ui.indent(title, |ui| {
+            ui.add(
+                egui::ProgressBar::new(metrics.fraction.clamp(0.0, 1.0))
+                    .text(metrics.compact_badge())
+                    .desired_width(ui.available_width().max(80.0)),
+            );
+        });
+    }
 }

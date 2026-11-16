@@ -7,6 +7,8 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::DiagnosticReport;
+use crate::llm::LlmStreamUpdate;
+use crate::progress::ProgressMetrics;
 
 /// Maximum number of log entries retained in memory for the Live Console panel.
 pub const MAX_LOG_ENTRIES: usize = 1_000;
@@ -73,6 +75,8 @@ pub struct PipelineProgress {
     pub image_2d: StepState,
     pub model_3d: StepState,
     pub spritesheet: StepState,
+    /// Fine-grained sub-stage `%` / step progress parsed from `tqdm` or `[PROGRESS]` markers.
+    pub active_subprogress: Option<ProgressMetrics>,
 }
 
 impl PipelineProgress {
@@ -206,8 +210,10 @@ pub struct LoadedImageAsset {
 pub enum AppEvent {
     Log(LogLevel, String),
     LlmHealthResult(Result<Vec<String>, String>),
+    PromptRefineStream(LlmStreamUpdate),
     PromptRefined(Result<String, String>),
     StageStarted(PipelineStage),
+    StageProgress(ProgressMetrics),
     ImageGenerated {
         path: PathBuf,
         elapsed_secs: f32,

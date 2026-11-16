@@ -3,6 +3,7 @@
 
 import argparse
 import gc
+import json
 import sys
 from pathlib import Path
 
@@ -173,6 +174,16 @@ def run_generation(args) -> Path:
         f"[STAGE] Synthesizing 1024x1024 concept image (steps={args.steps}, seed={args.seed})...",
         flush=True,
     )
+
+    def step_progress_callback(_pipe, step_idx, _timestep, callback_kwargs):
+        cur = int(step_idx) + 1
+        print(
+            "[PROGRESS] "
+            + json.dumps({"label": "FLUX.2 Denoising", "current": cur, "total": int(args.steps)}),
+            flush=True,
+        )
+        return callback_kwargs
+
     with torch.inference_mode():
         generator = torch.Generator(device=device).manual_seed(args.seed)
         raw_image = pipe(
@@ -183,6 +194,7 @@ def run_generation(args) -> Path:
             guidance_scale=args.guidance_scale,
             max_sequence_length=512,
             generator=generator,
+            callback_on_step_end=step_progress_callback,
         ).images[0]
 
         if args.raw_output is not None:

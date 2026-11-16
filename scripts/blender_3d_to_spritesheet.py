@@ -524,6 +524,15 @@ def render_frames(scene, armature_obj, bounds, animations, output_dir: Path, ren
 
             done_frames += 1
             print(
+                "[PROGRESS] "
+                + json.dumps({
+                    "label": f"Rendering {frame_id}",
+                    "current": done_frames,
+                    "total": total_frames,
+                }),
+                flush=True,
+            )
+            print(
                 f"[STAGE] Rendered frame {done_frames}/{total_frames}: {frame_id}.png",
                 flush=True,
             )
@@ -628,6 +637,12 @@ def parse_arguments():
         default=256,
         help="Square pixel resolution per frame (default: 256).",
     )
+    parser.add_argument(
+        "--export-rigged-glb",
+        type=Path,
+        default=None,
+        help="Optional path to export the skinned CharArmature + NLA animation clips as a .glb.",
+    )
     args = parser.parse_args(script_args)
 
     if not args.model.exists():
@@ -635,6 +650,40 @@ def parse_arguments():
         sys.exit(1)
 
     return args
+
+
+def export_rigged_animated_glb(scene, armature_obj, bounds, animations: dict, out_glb: Path):
+    """Bakes each animation row as a keyframed Action / NLA track on `armature_obj` and exports `.glb`."""
+    if armature_obj.animation_data is None:
+        armature_obj.animation_data_create()
+
+    for anim_name, frames in animations.items():
+        action = bpy.data.actions.new(name=anim_name)
+        armature_obj.animation_data.action = action
+        for idx, pose in enumerate(frames):
+            frame_num = idx * 3 + 1
+            scene.frame_set(frame_num)
+            apply_pose(armature_obj, pose, bounds)
+            armature_obj.keyframe_insert(data_path="location", frame=frame_num)
+            armature_obj.keyframe_insert(data_path="scale", frame=frame_num)
+            for pb in armature_obj.pose.bones:
+                pb.keyframe_insert(data_path="location", frame=frame_num)
+                pb.keyframe_insert(data_path="rotation_quaternion", frame=frame_num)
+                pb.keyframe_insert(data_path="rotation_euler", frame=frame_num)
+
+        track = armature_obj.animation_data.nla_tracks.new()
+        track.name = anim_name
+        track.strips.new(anim_name, 1, action)
+
+    armature_obj.animation_data.action = None
+    out_glb.parent.mkdir(parents=True, exist_ok=True)
+    bpy.ops.export_scene.gltf(
+        filepath=str(out_glb),
+        export_format="GLB",
+        export_animations=True,
+        export_skins=True,
+    )
+    print(f"[RIGGED_GLB] {out_glb.resolve()}", flush=True)
 
 
 def main():
@@ -662,6 +711,9 @@ def main():
         frames_dir,
         render_res=frame_res,
     )
+
+    if args.export_rigged_glb is not None:
+        export_rigged_animated_glb(scene, armature_obj, bounds, animations, args.export_rigged_glb)
 
     print("[STAGE] Packing spritesheet PNG & writing metadata...", flush=True)
     pack_spritesheet(rendered_grid, spritesheet_path, render_res=frame_res)

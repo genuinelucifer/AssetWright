@@ -2,6 +2,7 @@
 """Stage 2: 3D mesh + multiview texture reconstruction from an RGBA image using Hunyuan3D-2."""
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -65,16 +66,20 @@ def run_image_to_3d(input_path: Path, output_path: Path, model_id: str) -> Path:
     image = Image.open(input_path).convert("RGBA")
 
     print(f"[STAGE] Loading Hunyuan3D-2 pipelines ({model_id})...", flush=True)
+    print('[PROGRESS] {"label":"Loading Hunyuan3D-2","percent":15.0}', flush=True)
     pipeline_shapegen = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(model_id)
     pipeline_texgen = Hunyuan3DPaintPipeline.from_pretrained(model_id)
 
     print("[STAGE] Reconstructing 3D character geometry (DiT Flow Matching)...", flush=True)
+    print('[PROGRESS] {"label":"3D Geometry DiT","percent":45.0}', flush=True)
     mesh = pipeline_shapegen(image=image)[0]
 
     print("[STAGE] Baking multiview texture maps onto 3D mesh...", flush=True)
+    print('[PROGRESS] {"label":"Multiview Texture Paint","percent":80.0}', flush=True)
     mesh = pipeline_texgen(mesh, image=image)
 
     print("[STAGE] Exporting binary glTF (.glb)...", flush=True)
+    print('[PROGRESS] {"label":"Exporting GLB","percent":95.0}', flush=True)
     mesh.export(str(output_path))
     resolved = output_path.resolve()
     print(f"[OUTPUT] {resolved}", flush=True)

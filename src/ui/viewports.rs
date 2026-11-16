@@ -6,6 +6,7 @@ use eframe::egui;
 use egui_model_viewer::{ModelViewer, ModelViewerResponse};
 
 use crate::state::{LoadedImageAsset, PipelineStage, SpritesheetMeta};
+use crate::ui::animation_player::{SpriteAnimationPlayer, SpritesheetViewportLayout};
 
 /// Interactive zoom & pan transform for a 2D asset canvas (Viewport 1 or Viewport 3).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,6 +49,8 @@ pub struct ViewportSettings {
     pub spritesheet_show_grid: bool,
     pub spritesheet_pixel_crisp: bool,
     pub spritesheet_transform: Canvas2dTransform,
+    pub spritesheet_layout: SpritesheetViewportLayout,
+    pub anim_player: SpriteAnimationPlayer,
 }
 
 impl Default for ViewportSettings {
@@ -59,6 +62,8 @@ impl Default for ViewportSettings {
             spritesheet_show_grid: true,
             spritesheet_pixel_crisp: false,
             spritesheet_transform: Canvas2dTransform::default(),
+            spritesheet_layout: SpritesheetViewportLayout::default(),
+            anim_player: SpriteAnimationPlayer::default(),
         }
     }
 }
@@ -422,73 +427,167 @@ pub fn show_spritesheet_viewport(
                     }
                     ui.checkbox(&mut vp_settings.spritesheet_show_grid, "Grid");
                     ui.checkbox(&mut vp_settings.spritesheet_checkerboard, "Checker");
+                    if asset.is_some() {
+                        ui.separator();
+                        for (mode, label, tip) in [
+                            (
+                                SpritesheetViewportLayout::PlayerOnly,
+                                "🎬 Anim",
+                                "Show full-width live 2D animation previewer",
+                            ),
+                            (
+                                SpritesheetViewportLayout::SheetOnly,
+                                "▦ Sheet",
+                                "Show full-width spritesheet grid only",
+                            ),
+                            (
+                                SpritesheetViewportLayout::SplitSheetAndPlayer,
+                                "◫ Split",
+                                "Show spritesheet grid alongside live 2D animation player",
+                            ),
+                        ] {
+                            if ui
+                                .selectable_label(vp_settings.spritesheet_layout == mode, label)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                vp_settings.spritesheet_layout = mode;
+                            }
+                        }
+                    }
                 });
             });
 
             ui.add_space(4.0);
 
             let avail = ui.available_size().max(egui::vec2(32.0, 32.0));
-            let sense = if asset.is_some() {
-                egui::Sense::click_and_drag()
-            } else {
-                egui::Sense::hover()
-            };
-            let (canvas_rect, response) = ui.allocate_exact_size(avail, sense);
-            let painter = ui.painter_at(canvas_rect);
-            painter.rect_filled(canvas_rect, 6.0, ui.visuals().extreme_bg_color);
-
-            let inner = canvas_rect.shrink(6.0);
             if let Some(img) = asset {
-                handle_2d_canvas_input(
-                    ui,
-                    &response,
-                    inner,
-                    &mut vp_settings.spritesheet_transform,
-                );
-                let fitted = fit_aspect_rect(inner, img.width as f32, img.height as f32);
-                let draw_rect = vp_settings.spritesheet_transform.apply(fitted);
-                let clipped = painter.with_clip_rect(inner);
-                if vp_settings.spritesheet_checkerboard {
-                    paint_checkerboard(&clipped, draw_rect.intersect(inner), ui.visuals().dark_mode);
+                vp_settings.anim_player.clamp_to_meta(meta);
+                match vp_settings.spritesheet_layout {
+                    SpritesheetViewportLayout::SplitSheetAndPlayer => {
+                        let gap = 8.0;
+                        let sheet_w = ((avail.x - gap) * 0.60).max(96.0);
+                        let (full_rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+                        let left_rect = egui::Rect::from_min_size(
+                            full_rect.min,
+                            egui::vec2(sheet_w, avail.y),
+                        );
+                        let right_rect = egui::Rect::from_min_max(
+                            egui::pos2(left_rect.right() + gap, full_rect.top()),
+                            full_rect.max,
+                        );
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(left_rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                            |ui| {
+                                render_spritesheet_sheet_canvas(ui, img, meta, vp_settings);
+                            },
+                        );
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(right_rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                            |ui| {
+                                vp_settings.anim_player.show(
+                                    ui,
+                                    img,
+                                    meta,
+                                    vp_settings.spritesheet_checkerboard,
+                                );
+                            },
+                        );
+                    }
+                    SpritesheetViewportLayout::SheetOnly => {
+                        render_spritesheet_sheet_canvas(ui, img, meta, vp_settings);
+                    }
+                    SpritesheetViewportLayout::PlayerOnly => {
+                        vp_settings.anim_player.show(
+                            ui,
+                            img,
+                            meta,
+                            vp_settings.spritesheet_checkerboard,
+                        );
+                    }
                 }
-                clipped.image(
-                    img.texture.id(),
-                    draw_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
-
-                if vp_settings.spritesheet_show_grid {
-                    paint_spritesheet_grid(&clipped, draw_rect, meta);
-                }
-                response.on_hover_text(format!(
-                    "{}\nScroll: Zoom • Drag: Pan • Double-click: Fit",
-                    img.path.display()
-                ));
-            } else if *stage == PipelineStage::GeneratingSpritesheet {
-                paint_centered_busy(
-                    ui,
-                    inner,
-                    "Auto-rigging & baking spritesheet frames in headless Blender...",
-                );
             } else {
-                paint_centered_multiline(
-                    &painter,
-                    inner,
-                    "Character spritesheet (Walk • Idle • Jump & Fall) will appear here after Stage 3",
-                    egui::FontId::proportional(13.0),
-                    ui.visuals().weak_text_color(),
+                let (canvas_rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+                let painter = ui.painter_at(canvas_rect);
+                painter.rect_filled(canvas_rect, 6.0, ui.visuals().extreme_bg_color);
+                let inner = canvas_rect.shrink(6.0);
+
+                if *stage == PipelineStage::GeneratingSpritesheet {
+                    paint_centered_busy(
+                        ui,
+                        inner,
+                        "Auto-rigging & baking spritesheet frames in headless Blender...",
+                    );
+                } else {
+                    paint_centered_multiline(
+                        &painter,
+                        inner,
+                        "Character spritesheet & live animation player (Walk • Idle • Jump & Fall) will appear here after Stage 3",
+                        egui::FontId::proportional(13.0),
+                        ui.visuals().weak_text_color(),
+                    );
+                }
+
+                painter.rect_stroke(
+                    canvas_rect,
+                    6.0,
+                    ui.visuals().widgets.noninteractive.bg_stroke,
+                    egui::StrokeKind::Inside,
                 );
             }
-
-            painter.rect_stroke(
-                canvas_rect,
-                6.0,
-                ui.visuals().widgets.noninteractive.bg_stroke,
-                egui::StrokeKind::Inside,
-            );
         });
     });
+}
+
+fn render_spritesheet_sheet_canvas(
+    ui: &mut egui::Ui,
+    img: &LoadedImageAsset,
+    meta: &SpritesheetMeta,
+    vp_settings: &mut ViewportSettings,
+) {
+    let avail = ui.available_size().max(egui::vec2(32.0, 32.0));
+    let (canvas_rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+    let painter = ui.painter_at(canvas_rect);
+    painter.rect_filled(canvas_rect, 6.0, ui.visuals().extreme_bg_color);
+
+    let inner = canvas_rect.shrink(6.0);
+    handle_2d_canvas_input(
+        ui,
+        &response,
+        inner,
+        &mut vp_settings.spritesheet_transform,
+    );
+    let fitted = fit_aspect_rect(inner, img.width as f32, img.height as f32);
+    let draw_rect = vp_settings.spritesheet_transform.apply(fitted);
+    let clipped = painter.with_clip_rect(inner);
+    if vp_settings.spritesheet_checkerboard {
+        paint_checkerboard(&clipped, draw_rect.intersect(inner), ui.visuals().dark_mode);
+    }
+    clipped.image(
+        img.texture.id(),
+        draw_rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+
+    if vp_settings.spritesheet_show_grid {
+        paint_spritesheet_grid(&clipped, draw_rect, meta);
+    }
+    response.on_hover_text(format!(
+        "{}\nScroll: Zoom • Drag: Pan • Double-click: Fit",
+        img.path.display()
+    ));
+
+    painter.rect_stroke(
+        canvas_rect,
+        6.0,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
 }
 
 fn handle_2d_canvas_input(

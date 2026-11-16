@@ -4,9 +4,10 @@
 //! stage-level resume/re-run modes, and instant child-process cancellation.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -16,6 +17,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{AppConfig, BinaryStatus, ViewSide, expand_tilde, resolve_python_path};
+use crate::progress::{StreamSegment, read_progress_and_lines};
 use crate::state::{AppEvent, LogLevel, PipelineStage, SpritesheetMeta};
 
 /// Standard filenames written inside each per-run asset folder.
@@ -979,6 +981,9 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    #[cfg(unix)]
+    cmd.process_group(0);
+
     let mut child = cmd
         .spawn()
         .map_err(|e| StageError::Failed(format!("Failed to launch {stage_label}: {e}")))?;
@@ -990,7 +995,7 @@ where
         let cancel_out = cancel.clone();
         let tail_out = Arc::clone(&tail_lines);
         thread::spawn(move || {
-            stream_pipe_lines(stdout, false, &tx_out, &tail_out);
+            stream_pipe_lines(stdout, false, &tx_out, &cancel_out, &tail_out);
             cancel_out.notify_pipe_closed();
         })
     });
@@ -1000,14 +1005,14 @@ where
         let cancel_err = cancel.clone();
         let tail_err = Arc::clone(&tail_lines);
         thread::spawn(move || {
-            stream_pipe_lines(stderr, true, &tx_err, &tail_err);
+            stream_pipe_lines(stderr, true, &tx_err, &cancel_err, &tail_err);
             cancel_err.notify_pipe_closed();
         })
     });
 
     let status = loop {
         if cancel.is_cancelled() {
-            let _ = child.kill();
+            kill_child_process_tree(&mut child);
             let _ = child.wait();
             if let Some(h) = stdout_handle {
                 let _ = h.join();
@@ -1025,7 +1030,7 @@ where
                 on_event();
                 let cancelled_now = cancel.wait_briefly(Duration::from_millis(30));
                 if cancelled_now {
-                    let _ = child.kill();
+                    kill_child_process_tree(&mut child);
                     let _ = child.wait();
                     if let Some(h) = stdout_handle {
                         let _ = h.join();
@@ -1038,7 +1043,7 @@ where
                 }
             }
             Err(e) => {
-                let _ = child.kill();
+                kill_child_process_tree(&mut child);
                 return Err(StageError::Failed(format!(
                     "Error waiting for {stage_label}: {e}"
                 )));
@@ -1080,37 +1085,51 @@ where
     }
 }
 
+/// Terminates both the spawned child process and any nested grandchildren inside its OS process group.
+fn kill_child_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        let pgid = child.id() as i32;
+        if pgid > 1 {
+            // Negative PID signals every process in the child's process group (`killpg`).
+            unsafe {
+                let _ = kill(-pgid, SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
 fn stream_pipe_lines<R: std::io::Read>(
     reader: R,
     is_stderr: bool,
     tx: &Sender<AppEvent>,
+    cancel: &PipelineCancelHandle,
     tail_lines: &Arc<Mutex<Vec<String>>>,
 ) {
-    let buf = BufReader::new(reader);
-    for line_res in buf.lines() {
-        let Ok(raw_line) = line_res else {
-            break;
-        };
-        // Collapse tqdm-style `\r` overwrites within a line to the latest non-empty frame
-        let cleaned = raw_line
-            .rsplit('\r')
-            .map(str::trim)
-            .find(|seg| !seg.is_empty())
-            .unwrap_or("");
-        if cleaned.is_empty() {
-            continue;
+    read_progress_and_lines(reader, |segment| match segment {
+        StreamSegment::Progress(metrics) => {
+            let _ = tx.send(AppEvent::StageProgress(metrics));
+            // Wake main wait loop briefly so `on_event()` repaints the progress bar immediately
+            cancel.notify_pipe_closed();
         }
+        StreamSegment::Line(cleaned) => {
+            let level = classify_log_line(&cleaned, is_stderr);
+            let _ = tx.send(AppEvent::Log(level, cleaned.clone()));
+            cancel.notify_pipe_closed();
 
-        let level = classify_log_line(cleaned, is_stderr);
-        let _ = tx.send(AppEvent::Log(level, cleaned.to_string()));
-
-        if let Ok(mut guard) = tail_lines.lock() {
-            if guard.len() >= 16 {
-                guard.remove(0);
+            if let Ok(mut guard) = tail_lines.lock() {
+                if guard.len() >= 16 {
+                    guard.remove(0);
+                }
+                guard.push(cleaned);
             }
-            guard.push(cleaned.to_string());
         }
-    }
+    });
 }
 
 fn classify_log_line(line: &str, is_stderr: bool) -> LogLevel {
