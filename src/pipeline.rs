@@ -16,7 +16,11 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AppConfig, BinaryStatus, ViewSide, expand_tilde, resolve_python_path};
+use crate::config::{
+    AppConfig, BinaryStatus, CameraMode, ViewSide, default_animations_csv, expand_tilde,
+    resolve_python_path,
+};
+use crate::postprocess::apply_pixel_art_to_sheet;
 use crate::progress::{StreamSegment, read_progress_and_lines};
 use crate::state::{AppEvent, LogLevel, PipelineStage, SpritesheetMeta};
 
@@ -26,6 +30,7 @@ pub const CONCEPT_RAW_FILENAME: &str = "character_raw.png";
 pub const CONCEPT_RGBA_FILENAME: &str = "character_rgba.png";
 pub const MODEL_GLB_FILENAME: &str = "character.glb";
 pub const SPRITESHEET_FILENAME: &str = "character_spritesheet.png";
+pub const NORMAL_SPRITESHEET_FILENAME: &str = "character_spritesheet_normal.png";
 pub const SPRITESHEET_META_FILENAME: &str = "spritesheet_meta.json";
 pub const FRAMES_DIRNAME: &str = "frames";
 
@@ -664,6 +669,7 @@ pub fn execute_pipeline_blocking<F>(
     );
 
     let blender_bin = job.config.effective_blender_bin();
+    let normal_spritesheet_path = run_dir.join(NORMAL_SPRITESHEET_FILENAME);
     let mut cmd = Command::new(&blender_bin);
     cmd.arg("-b")
         .arg("-P")
@@ -680,6 +686,21 @@ pub fn execute_pipeline_blocking<F>(
         .arg(job.config.view_side.as_cli_str())
         .arg("--frame-size")
         .arg(job.config.frame_size.to_string());
+
+    if job.config.camera_mode != CameraMode::Side {
+        cmd.arg("--camera-mode")
+            .arg(job.config.camera_mode.as_cli_str());
+    }
+    let anim_trimmed = job.config.animations_csv.trim();
+    if !anim_trimmed.is_empty() && anim_trimmed != default_animations_csv() {
+        cmd.arg("--animations").arg(anim_trimmed);
+    }
+    if job.config.cel_shade {
+        cmd.arg("--cel-shade");
+    }
+    if job.config.emit_normal_map {
+        cmd.arg("--emit-normals").arg(&normal_spritesheet_path);
+    }
 
     let t0 = Instant::now();
     match run_streaming_command(cmd, "Stage 3 (Headless Blender)", cancel, tx, on_event) {
@@ -716,10 +737,51 @@ pub fn execute_pipeline_blocking<F>(
         return;
     }
 
-    let elapsed = t0.elapsed().as_secs_f32();
-    let parsed_meta = fs::read_to_string(&spritesheet_meta_path)
+    let mut parsed_meta = fs::read_to_string(&spritesheet_meta_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<SpritesheetMeta>(&raw).ok());
+
+    // Optional pure-Rust Pixel-Art quantization, Oklab palette snap, and 1px outline pass
+    if job.config.pixel_art.enabled
+        && let Ok(img) = image::open(&spritesheet_path)
+    {
+        let rgba = img.to_rgba8();
+        let (cols, rows) = match parsed_meta.as_ref() {
+            Some(m) => (m.columns.max(1), m.rows.len().max(1) as u32),
+            None => (6, 3),
+        };
+        let (processed, cw, ch) =
+            apply_pixel_art_to_sheet(&rgba, cols, rows, &job.config.pixel_art);
+        if processed.save(&spritesheet_path).is_ok() {
+            if let Some(ref mut m) = parsed_meta {
+                m.frame_width = cw;
+                m.frame_height = ch;
+            }
+            if job.write_legacy_manifest
+                && let Some(ref m) = parsed_meta
+                && let Ok(serialized) = serde_json::to_string_pretty(m)
+            {
+                let _ = fs::write(&spritesheet_meta_path, serialized);
+            }
+            if normal_spritesheet_path.is_file()
+                && let Ok(norm_img) = image::open(&normal_spritesheet_path)
+            {
+                let target_w = cw * cols;
+                let target_h = ch * rows;
+                if norm_img.width() != target_w || norm_img.height() != target_h {
+                    let resized_norm = image::imageops::resize(
+                        &norm_img.to_rgba8(),
+                        target_w,
+                        target_h,
+                        image::imageops::FilterType::Nearest,
+                    );
+                    let _ = resized_norm.save(&normal_spritesheet_path);
+                }
+            }
+        }
+    }
+
+    let elapsed = t0.elapsed().as_secs_f32();
 
     if !job.write_legacy_manifest && spritesheet_meta_path.is_file() {
         // In Project Mode, spritesheet metadata lives directly inside `assetwright.json`
@@ -738,6 +800,16 @@ pub fn execute_pipeline_blocking<F>(
         && let Err(err) = manifest.save_to_dir(&run_dir)
     {
         emit(tx, on_event, AppEvent::Log(LogLevel::Warn, err));
+    }
+
+    if normal_spritesheet_path.is_file() {
+        emit(
+            tx,
+            on_event,
+            AppEvent::NormalMapGenerated {
+                path: normal_spritesheet_path,
+            },
+        );
     }
 
     emit(

@@ -1,6 +1,6 @@
 //! Application state, pipeline stage state machine, log ring-buffer, and UI events.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
@@ -152,20 +152,32 @@ impl LogBuffer {
     }
 }
 
+/// Per-frame 2D attachment socket coordinates (`"hand_r"`, `"hand_l"`, `"head"`, `"back"`)
+/// in normalized `[u, v]` (`0.0..=1.0`, top-left origin).
+pub type FrameSocketCoords = BTreeMap<String, [f32; 2]>;
+
+fn default_camera_mode_str() -> String {
+    "side".to_string()
+}
+
 /// Metadata for a single animation row inside the generated spritesheet.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpritesheetRowMeta {
     pub name: String,
     pub frame_count: u32,
     pub frames: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sockets: Vec<FrameSocketCoords>,
 }
 
 /// Companion metadata written by `scripts/blender_3d_to_spritesheet.py`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpritesheetMeta {
     pub frame_width: u32,
     pub frame_height: u32,
     pub columns: u32,
+    #[serde(default = "default_camera_mode_str")]
+    pub camera_mode: String,
     pub rows: Vec<SpritesheetRowMeta>,
 }
 
@@ -175,21 +187,25 @@ impl Default for SpritesheetMeta {
             frame_width: 256,
             frame_height: 256,
             columns: 6,
+            camera_mode: default_camera_mode_str(),
             rows: vec![
                 SpritesheetRowMeta {
                     name: "walk".to_string(),
                     frame_count: 6,
                     frames: (0..6).map(|i| format!("walk_{i:02}")).collect(),
+                    sockets: Vec::new(),
                 },
                 SpritesheetRowMeta {
                     name: "idle".to_string(),
                     frame_count: 4,
                     frames: (0..4).map(|i| format!("idle_{i:02}")).collect(),
+                    sockets: Vec::new(),
                 },
                 SpritesheetRowMeta {
                     name: "action".to_string(),
                     frame_count: 2,
                     frames: vec!["jump".to_string(), "fall".to_string()],
+                    sockets: Vec::new(),
                 },
             ],
         }
@@ -226,6 +242,9 @@ pub enum AppEvent {
         path: PathBuf,
         meta: Option<SpritesheetMeta>,
         elapsed_secs: f32,
+    },
+    NormalMapGenerated {
+        path: PathBuf,
     },
     PipelineCompleted {
         run_dir: PathBuf,

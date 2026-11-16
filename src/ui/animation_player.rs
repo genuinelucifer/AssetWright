@@ -36,6 +36,7 @@ pub struct SpriteAnimationPlayer {
     pub onion_skin: bool,
     pub show_pivot: bool,
     pub show_bounds: bool,
+    pub show_sockets: bool,
     last_tick_time: Option<f64>,
     accum_secs: f64,
 }
@@ -52,6 +53,7 @@ impl Default for SpriteAnimationPlayer {
             onion_skin: false,
             show_pivot: true,
             show_bounds: false,
+            show_sockets: false,
             last_tick_time: None,
             accum_secs: 0.0,
         }
@@ -240,6 +242,14 @@ impl SpriteAnimationPlayer {
                 ui.checkbox(&mut self.show_pivot, "Pivot")
                     .on_hover_text("Show ground baseline and character foot pivot crosshair");
                 ui.checkbox(&mut self.show_bounds, "Box");
+                let has_sockets = meta
+                    .rows
+                    .get(self.selected_row)
+                    .is_some_and(|r| !r.sockets.is_empty());
+                if has_sockets {
+                    ui.checkbox(&mut self.show_sockets, "Sockets")
+                        .on_hover_text("Show projected 2D attachment sockets (hand_r, hand_l, head, back)");
+                }
                 ui.weak(format!(
                     "[{}/{}] {}",
                     self.current_frame + 1,
@@ -321,6 +331,26 @@ impl SpriteAnimationPlayer {
                     ],
                     guide_stroke,
                 );
+            }
+
+            if self.show_sockets
+                && let Some(row) = meta.rows.get(self.selected_row)
+                && let Some(sock_map) = row.sockets.get(self.current_frame)
+            {
+                for (sname, &[raw_u, v]) in sock_map {
+                    let u = if self.flip_x { 1.0 - raw_u } else { raw_u };
+                    let pos = egui::pos2(
+                        draw_rect.left() + u.clamp(0.0, 1.0) * draw_rect.width(),
+                        draw_rect.top() + v.clamp(0.0, 1.0) * draw_rect.height(),
+                    );
+                    let col = match sname.as_str() {
+                        "hand_r" => egui::Color32::from_rgb(255, 95, 95),
+                        "hand_l" => egui::Color32::from_rgb(80, 215, 255),
+                        "head" => egui::Color32::from_rgb(255, 215, 80),
+                        _ => egui::Color32::from_rgb(195, 145, 255),
+                    };
+                    clipped.circle_stroke(pos, 4.0, egui::Stroke::new(1.5, col));
+                }
             }
 
             painter.rect_stroke(

@@ -9,14 +9,15 @@ use std::time::Duration;
 use eframe::{CreationContext, egui};
 use egui_model_viewer::ModelViewer;
 
-use crate::config::{AppConfig, DEFAULT_CONFIG_FILE, ViewSide, expand_tilde};
+use crate::config::{AppConfig, CameraMode, DEFAULT_CONFIG_FILE, ViewSide, expand_tilde};
 use crate::diagnostics::{DiagnosticReport, run_environment_diagnostics};
 use crate::llm::{LlmClient, LlmClientConfig};
 use crate::pipeline::{
-    CONCEPT_RAW_FILENAME, MANIFEST_FILENAME, PipelineCancelHandle, PipelineExecutionMode,
-    PipelineJob, PipelineScripts, RecentRunEntry, RunManifest, discover_recent_runs,
-    open_directory_in_file_manager, spawn_pipeline_worker,
+    CONCEPT_RAW_FILENAME, MANIFEST_FILENAME, NORMAL_SPRITESHEET_FILENAME, PipelineCancelHandle,
+    PipelineExecutionMode, PipelineJob, PipelineScripts, RecentRunEntry, RunManifest,
+    discover_recent_runs, open_directory_in_file_manager, spawn_pipeline_worker,
 };
+use crate::postprocess::{OutlineMode, PalettePreset};
 use crate::progress::ProgressMetrics;
 use crate::project::{ProjectError, ProjectWorkspace};
 use crate::state::{
@@ -54,8 +55,10 @@ pub struct AssetWrightApp {
     current_glb_path: Option<PathBuf>,
     model_viewer: ModelViewer,
     spritesheet_asset: Option<LoadedImageAsset>,
+    normal_spritesheet_asset: Option<LoadedImageAsset>,
     spritesheet_meta: SpritesheetMeta,
     viewport_settings: ViewportSettings,
+    style_options_open: bool,
 
     scripts: PipelineScripts,
     cancel_handle: PipelineCancelHandle,
@@ -123,8 +126,10 @@ impl AssetWrightApp {
             current_glb_path: None,
             model_viewer,
             spritesheet_asset: None,
+            normal_spritesheet_asset: None,
             spritesheet_meta: SpritesheetMeta::default(),
             viewport_settings: ViewportSettings::default(),
+            style_options_open: false,
             scripts: PipelineScripts::default(),
             cancel_handle: PipelineCancelHandle::new(),
             last_run_dir: None,
@@ -385,6 +390,11 @@ impl AssetWrightApp {
             entry.inference_steps = self.config.inference_steps;
             entry.guidance_scale = self.config.guidance_scale;
             entry.view_side = self.config.view_side;
+            entry.camera_mode = self.config.camera_mode;
+            entry.animations_csv = self.config.animations_csv.clone();
+            entry.cel_shade = self.config.cel_shade;
+            entry.emit_normal_map = self.config.emit_normal_map;
+            entry.pixel_art = self.config.pixel_art.clone();
             entry.frame_size = self.config.frame_size;
         }
         let _ = ws.save_atomic();
@@ -393,6 +403,7 @@ impl AssetWrightApp {
     fn restore_state_from_active_project_asset(&mut self) {
         self.concept_asset = None;
         self.spritesheet_asset = None;
+        self.normal_spritesheet_asset = None;
         self.current_glb_path = None;
         self.model_viewer.clear();
         self.spritesheet_meta = SpritesheetMeta::default();
@@ -400,6 +411,7 @@ impl AssetWrightApp {
         self.stage = PipelineStage::Idle;
         self.viewport_settings.concept_transform.reset();
         self.viewport_settings.spritesheet_transform.reset();
+        self.viewport_settings.show_normal_map = false;
 
         let Some(ref ws) = self.project else {
             return;
@@ -418,6 +430,11 @@ impl AssetWrightApp {
         self.config.inference_steps = entry.inference_steps;
         self.config.guidance_scale = entry.guidance_scale;
         self.config.view_side = entry.view_side;
+        self.config.camera_mode = entry.camera_mode;
+        self.config.animations_csv = entry.animations_csv.clone();
+        self.config.cel_shade = entry.cel_shade;
+        self.config.emit_normal_map = entry.emit_normal_map;
+        self.config.pixel_art = entry.pixel_art.clone();
         self.config.frame_size = entry.frame_size;
 
         self.progress.image_2d = entry
@@ -475,7 +492,7 @@ impl AssetWrightApp {
         }
         self.pending_project_texture_sync = false;
 
-        let (concept_opt, sheet_opt, meta_opt) = match self.project.as_ref() {
+        let (concept_opt, sheet_opt, normal_opt, meta_opt) = match self.project.as_ref() {
             Some(ws) => match ws.active_asset() {
                 Some(entry) => (
                     entry
@@ -485,6 +502,11 @@ impl AssetWrightApp {
                         .filter(|p| p.is_file()),
                     entry
                         .spritesheet_png
+                        .as_deref()
+                        .map(|r| ws.resolve_rel_path(r))
+                        .filter(|p| p.is_file()),
+                    entry
+                        .normal_spritesheet_png
                         .as_deref()
                         .map(|r| ws.resolve_rel_path(r))
                         .filter(|p| p.is_file()),
@@ -501,6 +523,17 @@ impl AssetWrightApp {
         if let Some(sheet_path) = sheet_opt {
             self.load_spritesheet_from_file(ctx, sheet_path, meta_opt);
         }
+        if let Some(norm_path) = normal_opt {
+            self.load_normal_spritesheet_from_file(ctx, norm_path);
+        }
+    }
+
+    pub fn has_normal_map_asset(&self) -> bool {
+        self.normal_spritesheet_asset.is_some()
+    }
+
+    pub fn spritesheet_meta(&self) -> &SpritesheetMeta {
+        &self.spritesheet_meta
     }
 
     fn active_project_concept_path(&self) -> Option<PathBuf> {
@@ -929,6 +962,9 @@ impl AssetWrightApp {
                     ),
                 );
                 self.viewport_settings.spritesheet_transform.reset();
+                if self.config.pixel_art.enabled {
+                    self.viewport_settings.spritesheet_pixel_crisp = true;
+                }
                 self.spritesheet_asset = Some(LoadedImageAsset {
                     path,
                     texture,
@@ -939,6 +975,24 @@ impl AssetWrightApp {
             Err(err) => {
                 self.logs.push(LogLevel::Error, err);
             }
+        }
+    }
+
+    fn load_normal_spritesheet_from_file(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if let Ok(color_img) = decode_color_image(&path) {
+            let [width, height] = color_img.size;
+            let options = if self.viewport_settings.spritesheet_pixel_crisp {
+                egui::TextureOptions::NEAREST
+            } else {
+                egui::TextureOptions::LINEAR
+            };
+            let texture = ctx.load_texture("spritesheet_normal_rgba", color_img, options);
+            self.normal_spritesheet_asset = Some(LoadedImageAsset {
+                path,
+                texture,
+                width,
+                height,
+            });
         }
     }
 
@@ -1037,6 +1091,12 @@ impl AssetWrightApp {
         if let Some(sheet) = found_sheet {
             self.load_spritesheet_from_file(ctx, sheet, None);
         }
+        let norm_candidate = dir.join(NORMAL_SPRITESHEET_FILENAME);
+        if norm_candidate.is_file() {
+            self.load_normal_spritesheet_from_file(ctx, norm_candidate);
+        } else {
+            self.normal_spritesheet_asset = None;
+        }
         self.last_run_dir = Some(dir.to_path_buf());
     }
 
@@ -1127,6 +1187,10 @@ impl AssetWrightApp {
                     self.progress.spritesheet = StepState::Done { elapsed_secs };
                     self.record_project_stage3_output(&path, meta.clone(), elapsed_secs);
                     self.load_spritesheet_from_file(ctx, path, meta);
+                }
+                AppEvent::NormalMapGenerated { path } => {
+                    self.record_project_normal_map_output(&path);
+                    self.load_normal_spritesheet_from_file(ctx, path);
                 }
                 AppEvent::PipelineCompleted { run_dir } => {
                     self.stage = PipelineStage::Completed;
@@ -1255,6 +1319,24 @@ impl AssetWrightApp {
             entry.stage3_secs = Some(elapsed_secs);
             entry.completed = true;
             entry.updated_at = chrono::Local::now().to_rfc3339();
+        }
+        let _ = ws.save_atomic();
+    }
+
+    fn record_project_normal_map_output(&mut self, normal_path: &Path) {
+        let Some(ref mut ws) = self.project else {
+            return;
+        };
+        let target_id = self
+            .active_pipeline_asset_id
+            .clone()
+            .or_else(|| ws.active_asset_id().map(ToString::to_string));
+        let Some(asset_id) = target_id else {
+            return;
+        };
+        let rel_norm = ws.to_portable_rel_path(normal_path);
+        if let Some(entry) = ws.asset_by_id_mut(&asset_id) {
+            entry.normal_spritesheet_png = rel_norm;
         }
         let _ = ws.save_atomic();
     }
@@ -1666,6 +1748,20 @@ impl AssetWrightApp {
                                 });
                         });
 
+                        // Collapsible Camera Projection, Motion Library & Pixel-Art Post-FX
+                        ui.add_space(4.0);
+                        let style_hdr = if self.style_options_open {
+                            "▾ 🎨 Camera, Motions & Pixel-Art Style"
+                        } else {
+                            "▸ 🎨 Camera, Motions & Pixel-Art Style"
+                        };
+                        if ui.small_button(style_hdr).clicked() {
+                            self.style_options_open = !self.style_options_open;
+                        }
+                        if self.style_options_open {
+                            self.render_style_and_motion_card(ui, is_busy);
+                        }
+
                         ui.add_space(6.0);
                         let active_prompt_nonempty = !self.refined_prompt.trim().is_empty()
                             || !self.raw_prompt.trim().is_empty();
@@ -1904,6 +2000,7 @@ impl AssetWrightApp {
                     show_spritesheet_viewport(
                         ui,
                         self.spritesheet_asset.as_ref(),
+                        self.normal_spritesheet_asset.as_ref(),
                         &self.spritesheet_meta,
                         &self.stage,
                         self.last_run_dir.is_some(),
@@ -1947,17 +2044,25 @@ impl AssetWrightApp {
         }
         if actions.clear_spritesheet {
             self.spritesheet_asset = None;
+            self.normal_spritesheet_asset = None;
         }
         if let Some(path) = actions.load_spritesheet_png {
             self.load_spritesheet_from_file(ctx, path, None);
         }
-        if actions.spritesheet_filter_toggled
-            && let Some(existing) = self.spritesheet_asset.as_ref().map(|a| a.path.clone())
-        {
-            let keep_s_xf = self.viewport_settings.spritesheet_transform;
-            let keep_meta = Some(self.spritesheet_meta.clone());
-            self.load_spritesheet_from_file(ctx, existing, keep_meta);
-            self.viewport_settings.spritesheet_transform = keep_s_xf;
+        if actions.spritesheet_filter_toggled {
+            if let Some(existing) = self.spritesheet_asset.as_ref().map(|a| a.path.clone()) {
+                let keep_s_xf = self.viewport_settings.spritesheet_transform;
+                let keep_meta = Some(self.spritesheet_meta.clone());
+                self.load_spritesheet_from_file(ctx, existing, keep_meta);
+                self.viewport_settings.spritesheet_transform = keep_s_xf;
+            }
+            if let Some(norm_existing) = self
+                .normal_spritesheet_asset
+                .as_ref()
+                .map(|a| a.path.clone())
+            {
+                self.load_normal_spritesheet_from_file(ctx, norm_existing);
+            }
         }
         if actions.open_run_folder {
             let target_dir = self
@@ -1973,6 +2078,163 @@ impl AssetWrightApp {
                 self.logs.push(LogLevel::Warn, err);
             }
         }
+    }
+    fn render_style_and_motion_card(&mut self, ui: &mut egui::Ui, is_busy: bool) {
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(8))
+            .corner_radius(6.0)
+            .show(ui, |ui| {
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("Camera:");
+                    egui::ComboBox::from_id_salt("camera_mode_combo")
+                        .selected_text(self.config.camera_mode.label())
+                        .width(175.0)
+                        .show_ui(ui, |ui| {
+                            for cm in [
+                                CameraMode::Side,
+                                CameraMode::TopDown4,
+                                CameraMode::Iso4,
+                                CameraMode::Iso8,
+                            ] {
+                                if ui
+                                    .selectable_value(&mut self.config.camera_mode, cm, cm.label())
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Clips:");
+                    if ui
+                        .add_enabled(
+                            !is_busy,
+                            egui::TextEdit::singleline(&mut self.config.animations_csv)
+                                .hint_text("walk,idle,action,run,slash,hurt,death")
+                                .desired_width(ui.available_width().max(80.0)),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (preset_label, csv) in [
+                        ("Core", "walk,idle,action"),
+                        ("+Combat", "walk,idle,run,slash,action,hurt,death"),
+                        ("All", "walk,idle,run,dash,slash,shoot,cast,action,hurt,death"),
+                    ] {
+                        if ui.small_button(preset_label).clicked() {
+                            self.config.animations_csv = csv.to_string();
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(&mut self.config.cel_shade, "Cel-Shade")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(&mut self.config.emit_normal_map, "2D Normal Map")
+                        .on_hover_text("Bake matching camera-space normal map sheet for 2D lighting")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(&mut self.config.pixel_art.enabled, "Pixel-Art Mode")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if self.config.pixel_art.enabled {
+                        ui.label("Size:");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.config.pixel_art.target_frame_px)
+                                    .speed(8)
+                                    .range(16..=256)
+                                    .suffix("px"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+
+                if self.config.pixel_art.enabled {
+                    ui.horizontal(|ui| {
+                        ui.label("Palette:");
+                        egui::ComboBox::from_id_salt("pixel_palette_combo")
+                            .selected_text(self.config.pixel_art.palette.label())
+                            .width(155.0)
+                            .show_ui(ui, |ui| {
+                                for pal in [
+                                    PalettePreset::FullColor,
+                                    PalettePreset::Endesga32,
+                                    PalettePreset::Sweetie16,
+                                    PalettePreset::Pico8,
+                                    PalettePreset::GameBoy4,
+                                    PalettePreset::OklabAuto16,
+                                    PalettePreset::OklabAuto32,
+                                ] {
+                                    let lbl = pal.label();
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.pixel_art.palette,
+                                            pal,
+                                            lbl,
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Outline:");
+                        egui::ComboBox::from_id_salt("pixel_outline_combo")
+                            .selected_text(self.config.pixel_art.outline.label())
+                            .width(155.0)
+                            .show_ui(ui, |ui| {
+                                for om in [
+                                    OutlineMode::None,
+                                    OutlineMode::Dark1px,
+                                    OutlineMode::AdaptiveDark1px,
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.pixel_art.outline,
+                                            om,
+                                            om.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                }
+
+                if changed {
+                    self.persist_config();
+                    self.sync_ui_to_active_project_asset_and_save();
+                }
+            });
     }
 }
 

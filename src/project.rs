@@ -12,12 +12,13 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::{AppConfig, ViewSide};
+use crate::config::{AppConfig, CameraMode, ViewSide, default_animations_csv};
 use crate::pipeline::{
     CONCEPT_RAW_FILENAME, CONCEPT_RGBA_FILENAME, FRAMES_DIRNAME, MANIFEST_FILENAME,
-    MODEL_GLB_FILENAME, RunManifest, SPRITESHEET_FILENAME, SPRITESHEET_META_FILENAME,
-    slugify_prompt,
+    MODEL_GLB_FILENAME, NORMAL_SPRITESHEET_FILENAME, RunManifest, SPRITESHEET_FILENAME,
+    SPRITESHEET_META_FILENAME, slugify_prompt,
 };
+use crate::postprocess::PixelArtConfig;
 use crate::state::SpritesheetMeta;
 use crate::ui::viewports::ViewportSettings;
 
@@ -55,6 +56,11 @@ pub struct ProjectDefaults {
     pub inference_steps: u32,
     pub guidance_scale: f32,
     pub view_side: ViewSide,
+    pub camera_mode: CameraMode,
+    pub animations_csv: String,
+    pub cel_shade: bool,
+    pub emit_normal_map: bool,
+    pub pixel_art: PixelArtConfig,
     pub frame_size: u32,
 }
 
@@ -66,6 +72,11 @@ impl Default for ProjectDefaults {
             inference_steps: app_default.inference_steps,
             guidance_scale: app_default.guidance_scale,
             view_side: app_default.view_side,
+            camera_mode: app_default.camera_mode,
+            animations_csv: app_default.animations_csv,
+            cel_shade: app_default.cel_shade,
+            emit_normal_map: app_default.emit_normal_map,
+            pixel_art: app_default.pixel_art,
             frame_size: app_default.frame_size,
         }
     }
@@ -78,6 +89,11 @@ impl ProjectDefaults {
             inference_steps: cfg.inference_steps,
             guidance_scale: cfg.guidance_scale,
             view_side: cfg.view_side,
+            camera_mode: cfg.camera_mode,
+            animations_csv: cfg.animations_csv.clone(),
+            cel_shade: cfg.cel_shade,
+            emit_normal_map: cfg.emit_normal_map,
+            pixel_art: cfg.pixel_art.clone(),
             frame_size: cfg.frame_size,
         }
     }
@@ -138,6 +154,11 @@ pub struct ProjectAssetEntry {
     pub inference_steps: u32,
     pub guidance_scale: f32,
     pub view_side: ViewSide,
+    pub camera_mode: CameraMode,
+    pub animations_csv: String,
+    pub cel_shade: bool,
+    pub emit_normal_map: bool,
+    pub pixel_art: PixelArtConfig,
     pub frame_size: u32,
     /// Relative directory inside the project root (e.g. `"assets/hero_warrior"`).
     pub rel_dir: String,
@@ -146,6 +167,7 @@ pub struct ProjectAssetEntry {
     pub concept_rgba_png: Option<String>,
     pub model_glb: Option<String>,
     pub spritesheet_png: Option<String>,
+    pub normal_spritesheet_png: Option<String>,
     pub spritesheet_meta: Option<SpritesheetMeta>,
     pub stage1_secs: Option<f32>,
     pub stage2_secs: Option<f32>,
@@ -169,12 +191,18 @@ impl Default for ProjectAssetEntry {
             inference_steps: def.inference_steps,
             guidance_scale: def.guidance_scale,
             view_side: def.view_side,
+            camera_mode: def.camera_mode,
+            animations_csv: default_animations_csv(),
+            cel_shade: def.cel_shade,
+            emit_normal_map: def.emit_normal_map,
+            pixel_art: def.pixel_art,
             frame_size: def.frame_size,
             rel_dir: format!("{PROJECT_ASSETS_DIR}/main_character"),
             concept_raw_png: None,
             concept_rgba_png: None,
             model_glb: None,
             spritesheet_png: None,
+            normal_spritesheet_png: None,
             spritesheet_meta: None,
             stage1_secs: None,
             stage2_secs: None,
@@ -200,12 +228,18 @@ impl ProjectAssetEntry {
             inference_steps: defaults.inference_steps,
             guidance_scale: defaults.guidance_scale,
             view_side: defaults.view_side,
+            camera_mode: defaults.camera_mode,
+            animations_csv: defaults.animations_csv.clone(),
+            cel_shade: defaults.cel_shade,
+            emit_normal_map: defaults.emit_normal_map,
+            pixel_art: defaults.pixel_art.clone(),
             frame_size: defaults.frame_size,
             rel_dir,
             concept_raw_png: None,
             concept_rgba_png: None,
             model_glb: None,
             spritesheet_png: None,
+            normal_spritesheet_png: None,
             spritesheet_meta: None,
             stage1_secs: None,
             stage2_secs: None,
@@ -364,6 +398,7 @@ impl ProjectWorkspace {
                 &asset.concept_rgba_png,
                 &asset.model_glb,
                 &asset.spritesheet_png,
+                &asset.normal_spritesheet_png,
             ]
             .into_iter()
             .flatten()
@@ -552,6 +587,7 @@ impl ProjectWorkspace {
             concept_rgba_png: remap(&src.concept_rgba_png),
             model_glb: remap(&src.model_glb),
             spritesheet_png: remap(&src.spritesheet_png),
+            normal_spritesheet_png: remap(&src.normal_spritesheet_png),
             rel_dir: new_rel_dir,
             ..src
         };
@@ -755,6 +791,12 @@ impl ProjectWorkspace {
             if asset.spritesheet_png.is_none() && abs_dir.join(SPRITESHEET_FILENAME).is_file() {
                 asset.spritesheet_png =
                     Some(format!("{}/{SPRITESHEET_FILENAME}", asset.rel_dir));
+            }
+            if asset.normal_spritesheet_png.is_none()
+                && abs_dir.join(NORMAL_SPRITESHEET_FILENAME).is_file()
+            {
+                asset.normal_spritesheet_png =
+                    Some(format!("{}/{NORMAL_SPRITESHEET_FILENAME}", asset.rel_dir));
             }
         }
     }

@@ -5,6 +5,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod llm;
 pub mod pipeline;
+pub mod postprocess;
 pub mod progress;
 pub mod project;
 pub mod state;

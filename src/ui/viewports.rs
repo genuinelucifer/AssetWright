@@ -50,6 +50,7 @@ pub struct ViewportSettings {
     pub spritesheet_pixel_crisp: bool,
     pub spritesheet_transform: Canvas2dTransform,
     pub spritesheet_layout: SpritesheetViewportLayout,
+    pub show_normal_map: bool,
     pub anim_player: SpriteAnimationPlayer,
 }
 
@@ -63,6 +64,7 @@ impl Default for ViewportSettings {
             spritesheet_pixel_crisp: false,
             spritesheet_transform: Canvas2dTransform::default(),
             spritesheet_layout: SpritesheetViewportLayout::default(),
+            show_normal_map: false,
             anim_player: SpriteAnimationPlayer::default(),
         }
     }
@@ -355,18 +357,24 @@ pub fn show_model_3d_viewport(
 pub fn show_spritesheet_viewport(
     ui: &mut egui::Ui,
     asset: Option<&LoadedImageAsset>,
+    normal_asset: Option<&LoadedImageAsset>,
     meta: &SpritesheetMeta,
     stage: &PipelineStage,
     has_run_dir: bool,
     vp_settings: &mut ViewportSettings,
     actions: &mut ViewportActions,
 ) {
+    let active_display_asset = if vp_settings.show_normal_map {
+        normal_asset.or(asset)
+    } else {
+        asset
+    };
     viewport_card_frame(ui).show(ui, |ui| {
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.strong("3. Generated Spritesheet");
-                if let Some(img) = asset {
+                if let Some(img) = active_display_asset {
                     ui.weak(format!(
                         "{}×{} • {}×{} Grid",
                         img.width,
@@ -427,7 +435,11 @@ pub fn show_spritesheet_viewport(
                     }
                     ui.checkbox(&mut vp_settings.spritesheet_show_grid, "Grid");
                     ui.checkbox(&mut vp_settings.spritesheet_checkerboard, "Checker");
-                    if asset.is_some() {
+                    if normal_asset.is_some() {
+                        ui.checkbox(&mut vp_settings.show_normal_map, "🗺 Normal")
+                            .on_hover_text("Preview baked 2D camera-space normal map spritesheet");
+                    }
+                    if active_display_asset.is_some() {
                         ui.separator();
                         for (mode, label, tip) in [
                             (
@@ -461,7 +473,7 @@ pub fn show_spritesheet_viewport(
             ui.add_space(4.0);
 
             let avail = ui.available_size().max(egui::vec2(32.0, 32.0));
-            if let Some(img) = asset {
+            if let Some(img) = active_display_asset {
                 vp_settings.anim_player.clamp_to_meta(meta);
                 match vp_settings.spritesheet_layout {
                     SpritesheetViewportLayout::SplitSheetAndPlayer => {
@@ -773,6 +785,7 @@ mod tests {
                 |ui| {
                     show_spritesheet_viewport(
                         ui,
+                        None,
                         None,
                         &meta,
                         &PipelineStage::Idle,

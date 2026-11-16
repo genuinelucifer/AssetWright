@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::postprocess::PixelArtConfig;
+
 /// Default filename for persisted workspace settings.
 pub const DEFAULT_CONFIG_FILE: &str = "config.json";
 
@@ -46,6 +48,40 @@ impl ViewSide {
             Self::Right => "Right (Facing Left)",
         }
     }
+}
+
+/// Multi-angle orthographic camera rigs supported by Stage 3 Blender baking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CameraMode {
+    #[default]
+    Side,
+    TopDown4,
+    Iso4,
+    Iso8,
+}
+
+impl CameraMode {
+    pub fn as_cli_str(self) -> &'static str {
+        match self {
+            Self::Side => "side",
+            Self::TopDown4 => "topdown4",
+            Self::Iso4 => "iso4",
+            Self::Iso8 => "iso8",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Side => "Side-Scroller (2D)",
+            Self::TopDown4 => "Top-Down RPG (4-Dir)",
+            Self::Iso4 => "Isometric (4-Dir)",
+            Self::Iso8 => "Isometric (8-Dir)",
+        }
+    }
+}
+
+pub fn default_animations_csv() -> String {
+    "walk,idle,action".to_string()
 }
 
 /// Validation result for an external binary path (`python` venv or `blender`).
@@ -103,6 +139,16 @@ pub struct AppConfig {
     pub guidance_scale: f32,
     /// Orthographic camera side for Blender spritesheet rendering.
     pub view_side: ViewSide,
+    /// Multi-angle camera projection mode (`side`, `topdown4`, `iso4`, `iso8`).
+    pub camera_mode: CameraMode,
+    /// Comma-separated animation clips to bake (`walk,idle,action,run,slash,...`).
+    pub animations_csv: String,
+    /// Apply quantized toon/cel shading bands in Blender.
+    pub cel_shade: bool,
+    /// Render a companion camera-space 2D normal-map spritesheet for dynamic 2D lighting.
+    pub emit_normal_map: bool,
+    /// Optional pure-Rust pixel-art quantization, palette snapping, and `1px` outline post-pass.
+    pub pixel_art: PixelArtConfig,
     /// Per-frame square pixel resolution (`width = height`) in Blender.
     pub frame_size: u32,
     /// Last opened project directory path (auto-reopened on launch when non-empty and valid).
@@ -127,6 +173,11 @@ impl Default for AppConfig {
             inference_steps: 28,
             guidance_scale: 4.0,
             view_side: ViewSide::Left,
+            camera_mode: CameraMode::Side,
+            animations_csv: default_animations_csv(),
+            cel_shade: false,
+            emit_normal_map: false,
+            pixel_art: PixelArtConfig::default(),
             frame_size: 256,
             last_opened_project: String::new(),
             recent_projects: Vec::new(),
