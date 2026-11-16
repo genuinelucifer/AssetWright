@@ -16,13 +16,19 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
+use crate::assets::AssetKind;
 use crate::config::{
     AppConfig, BinaryStatus, CameraMode, ViewSide, default_animations_csv, expand_tilde,
     resolve_python_path,
 };
-use crate::postprocess::apply_pixel_art_to_sheet;
+use crate::postprocess::{
+    apply_pixel_art_to_sheet, build_16_tile_autotile_sheet, build_icon_size_strip,
+    build_parallax_layers_from_vista, detect_nine_slice_margins, isolate_alpha_bbox_and_square,
+};
 use crate::progress::{StreamSegment, read_progress_and_lines};
-use crate::state::{AppEvent, LogLevel, PipelineStage, SpritesheetMeta};
+use crate::state::{
+    AppEvent, LogLevel, PipelineStage, SpritesheetMeta, SpritesheetRowMeta,
+};
 
 /// Standard filenames written inside each per-run asset folder.
 pub const MANIFEST_FILENAME: &str = "manifest.json";
@@ -50,6 +56,19 @@ impl Default for PipelineScripts {
             image_to_3d: base.join("image_to_3d.py"),
             blender_to_spritesheet: base.join("blender_3d_to_spritesheet.py"),
         }
+    }
+}
+
+impl PipelineScripts {
+    /// Resolves `blender_multi_asset.py` alongside `blender_to_spritesheet` or inside `scripts/`.
+    pub fn multi_asset_blender_script(&self) -> PathBuf {
+        if let Some(parent) = self.blender_to_spritesheet.parent() {
+            let sibling = parent.join("blender_multi_asset.py");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+        detect_scripts_root().join("blender_multi_asset.py")
     }
 }
 
@@ -377,13 +396,18 @@ pub fn execute_pipeline_blocking<F>(
     }
 
     // 1. Validate required binaries & scripts upfront for the requested stages
-    let needs_stage1 = matches!(job.mode, PipelineExecutionMode::Full);
+    let asset_kind = job.config.asset_kind;
+    let needs_stage1 =
+        matches!(job.mode, PipelineExecutionMode::Full) && asset_kind.uses_stage1_image();
     let needs_stage2 = matches!(
         job.mode,
         PipelineExecutionMode::Full | PipelineExecutionMode::FromConceptImage { .. }
-    );
+    ) && asset_kind.uses_stage2_3d();
+    let needs_stage3_blender = asset_kind.uses_stage3_blender();
 
-    if let Err((stage_tag, msg)) = preflight_validate(&job, needs_stage1, needs_stage2) {
+    if let Err((stage_tag, msg)) =
+        preflight_validate(&job, needs_stage1, needs_stage2, needs_stage3_blender)
+    {
         emit(
             tx,
             on_event,
@@ -447,21 +471,22 @@ pub fn execute_pipeline_blocking<F>(
     let frames_dir = run_dir.join(FRAMES_DIRNAME);
 
     // -------------------------------------------------------------------------
-    // Stage 1: 2D A-pose Character Concept (`scripts/image_creator.py`)
+    // Stage 1: 2D Synthesis (`scripts/image_creator.py`)
     // -------------------------------------------------------------------------
     match &job.mode {
-        PipelineExecutionMode::Full => {
+        PipelineExecutionMode::Full if needs_stage1 => {
             emit(
                 tx,
                 on_event,
                 AppEvent::StageStarted(PipelineStage::GeneratingImage),
             );
 
+            let stage1_prompt = asset_kind.format_stage1_prompt(&prompt_for_gen);
             let image_py = job.config.effective_image_python();
             let mut cmd = Command::new(&image_py);
             cmd.arg(&job.scripts.image_creator)
                 .arg("--prompt")
-                .arg(&prompt_for_gen)
+                .arg(&stage1_prompt)
                 .arg("--output")
                 .arg(&concept_rgba_path)
                 .arg("--raw-output")
@@ -474,6 +499,20 @@ pub fn execute_pipeline_blocking<F>(
                 .arg(format!("{:.2}", job.config.guidance_scale))
                 .arg("--seed")
                 .arg(job.config.seed.to_string());
+
+            if asset_kind != AssetKind::HumanoidCharacter {
+                cmd.arg("--no-pose-wrapper");
+            }
+            let seamless = asset_kind.seamless_mode();
+            if seamless != "none" {
+                cmd.arg("--seamless").arg(seamless);
+            }
+            if matches!(
+                asset_kind,
+                AssetKind::SeamlessTileset | AssetKind::ParallaxBackground
+            ) {
+                cmd.arg("--skip-isolation");
+            }
 
             let t0 = Instant::now();
             match run_streaming_command(cmd, "Stage 1 (FLUX.2 + BiRefNet)", cancel, tx, on_event) {
@@ -530,6 +569,9 @@ pub fn execute_pipeline_blocking<F>(
                     elapsed_secs: elapsed,
                 },
             );
+        }
+        PipelineExecutionMode::Full => {
+            // Stage 1 skipped (e.g. procedural 2D VFX flipbook rendered directly in Blender)
         }
         PipelineExecutionMode::FromConceptImage { concept_png, .. } => {
             if let Err(err) = ensure_file_in_run_dir(concept_png, &concept_rgba_path) {
@@ -660,7 +702,7 @@ pub fn execute_pipeline_blocking<F>(
     }
 
     // -------------------------------------------------------------------------
-    // Stage 3: Headless Blender Auto-Rigging & Spritesheet (`scripts/blender_3d_to_spritesheet.py`)
+    // Stage 3: Pure-Rust 2D Asset Packagers OR Headless Blender Baking
     // -------------------------------------------------------------------------
     emit(
         tx,
@@ -668,78 +710,227 @@ pub fn execute_pipeline_blocking<F>(
         AppEvent::StageStarted(PipelineStage::GeneratingSpritesheet),
     );
 
-    let blender_bin = job.config.effective_blender_bin();
     let normal_spritesheet_path = run_dir.join(NORMAL_SPRITESHEET_FILENAME);
-    let mut cmd = Command::new(&blender_bin);
-    cmd.arg("-b")
-        .arg("-P")
-        .arg(&job.scripts.blender_to_spritesheet)
-        .arg("--")
-        .arg(&model_glb_path)
-        .arg("--output")
-        .arg(&spritesheet_path)
-        .arg("--frames-dir")
-        .arg(&frames_dir)
-        .arg("--meta")
-        .arg(&spritesheet_meta_path)
-        .arg("--view-side")
-        .arg(job.config.view_side.as_cli_str())
-        .arg("--frame-size")
-        .arg(job.config.frame_size.to_string());
-
-    if job.config.camera_mode != CameraMode::Side {
-        cmd.arg("--camera-mode")
-            .arg(job.config.camera_mode.as_cli_str());
-    }
-    let anim_trimmed = job.config.animations_csv.trim();
-    if !anim_trimmed.is_empty() && anim_trimmed != default_animations_csv() {
-        cmd.arg("--animations").arg(anim_trimmed);
-    }
-    if job.config.cel_shade {
-        cmd.arg("--cel-shade");
-    }
-    if job.config.emit_normal_map {
-        cmd.arg("--emit-normals").arg(&normal_spritesheet_path);
-    }
-
     let t0 = Instant::now();
-    match run_streaming_command(cmd, "Stage 3 (Headless Blender)", cancel, tx, on_event) {
-        Ok(()) => {}
-        Err(StageError::Cancelled) => {
-            emit(tx, on_event, AppEvent::PipelineCancelled);
-            return;
+
+    let mut parsed_meta: Option<SpritesheetMeta> = if !needs_stage3_blender {
+        let src_rgba = match image::open(&concept_rgba_path) {
+            Ok(img) => img.to_rgba8(),
+            Err(e) => {
+                emit(
+                    tx,
+                    on_event,
+                    AppEvent::PipelineFailed {
+                        stage: "spritesheet".to_string(),
+                        error: format!(
+                            "Failed opening Stage 1 image '{}': {e}",
+                            concept_rgba_path.display()
+                        ),
+                    },
+                );
+                return;
+            }
+        };
+
+        let result: Result<(image::RgbaImage, SpritesheetMeta), String> = match asset_kind {
+            AssetKind::ItemIcon2D => build_icon_size_strip(&src_rgba, &run_dir),
+            AssetKind::SeamlessTileset => {
+                Ok(build_16_tile_autotile_sheet(
+                    &src_rgba,
+                    job.config.frame_size.clamp(16, 256),
+                ))
+            }
+            AssetKind::ParallaxBackground => build_parallax_layers_from_vista(&src_rgba, &run_dir),
+            AssetKind::UiNineSlice => {
+                let clean_ui = isolate_alpha_bbox_and_square(&src_rgba, 8, 8);
+                let margins = detect_nine_slice_margins(&clean_ui);
+                let (uw, uh) = clean_ui.dimensions();
+                let meta = SpritesheetMeta {
+                    frame_width: uw,
+                    frame_height: uh,
+                    columns: 1,
+                    camera_mode: "ui_nine_slice".to_string(),
+                    nine_slice_margins: Some(margins),
+                    rows: vec![SpritesheetRowMeta {
+                        name: "ui_panel".to_string(),
+                        frame_count: 1,
+                        frames: vec!["ui_panel".to_string()],
+                        sockets: Vec::new(),
+                    }],
+                };
+                Ok((clean_ui, meta))
+            }
+            _ => unreachable!(),
+        };
+
+        match result {
+            Ok((sheet_img, meta)) => {
+                if let Err(e) = sheet_img.save(&spritesheet_path) {
+                    emit(
+                        tx,
+                        on_event,
+                        AppEvent::PipelineFailed {
+                            stage: "spritesheet".to_string(),
+                            error: format!("Failed saving '{}': {e}", spritesheet_path.display()),
+                        },
+                    );
+                    return;
+                }
+                if job.write_legacy_manifest
+                    && let Ok(json_txt) = serde_json::to_string_pretty(&meta)
+                {
+                    let _ = fs::write(&spritesheet_meta_path, json_txt);
+                }
+                Some(meta)
+            }
+            Err(err) => {
+                emit(
+                    tx,
+                    on_event,
+                    AppEvent::PipelineFailed {
+                        stage: "spritesheet".to_string(),
+                        error: err,
+                    },
+                );
+                return;
+            }
         }
-        Err(StageError::Failed(err)) => {
+    } else {
+        let blender_bin = job.config.effective_blender_bin();
+        let mut cmd = Command::new(&blender_bin);
+
+        match asset_kind {
+            AssetKind::HumanoidCharacter => {
+                cmd.arg("-b")
+                    .arg("-P")
+                    .arg(&job.scripts.blender_to_spritesheet)
+                    .arg("--")
+                    .arg(&model_glb_path)
+                    .arg("--output")
+                    .arg(&spritesheet_path)
+                    .arg("--frames-dir")
+                    .arg(&frames_dir)
+                    .arg("--meta")
+                    .arg(&spritesheet_meta_path)
+                    .arg("--view-side")
+                    .arg(job.config.view_side.as_cli_str())
+                    .arg("--frame-size")
+                    .arg(job.config.frame_size.to_string());
+
+                if job.config.camera_mode != CameraMode::Side {
+                    cmd.arg("--camera-mode")
+                        .arg(job.config.camera_mode.as_cli_str());
+                }
+                let anim_trimmed = job.config.animations_csv.trim();
+                if !anim_trimmed.is_empty() && anim_trimmed != default_animations_csv() {
+                    cmd.arg("--animations").arg(anim_trimmed);
+                }
+                if job.config.cel_shade {
+                    cmd.arg("--cel-shade");
+                }
+                if job.config.emit_normal_map {
+                    cmd.arg("--emit-normals").arg(&normal_spritesheet_path);
+                }
+            }
+            AssetKind::CreatureMonster(arch) => {
+                cmd.arg("-b")
+                    .arg("-P")
+                    .arg(job.scripts.multi_asset_blender_script())
+                    .arg("--")
+                    .arg("--mode")
+                    .arg("creature")
+                    .arg("--model")
+                    .arg(&model_glb_path)
+                    .arg("--archetype")
+                    .arg(arch.as_cli_str())
+                    .arg("--output")
+                    .arg(&spritesheet_path)
+                    .arg("--frames-dir")
+                    .arg(&frames_dir)
+                    .arg("--meta")
+                    .arg(&spritesheet_meta_path)
+                    .arg("--frame-size")
+                    .arg(job.config.frame_size.to_string());
+            }
+            AssetKind::Prop3D(prop_style) => {
+                cmd.arg("-b")
+                    .arg("-P")
+                    .arg(job.scripts.multi_asset_blender_script())
+                    .arg("--")
+                    .arg("--mode")
+                    .arg("prop")
+                    .arg("--model")
+                    .arg(&model_glb_path)
+                    .arg("--prop-style")
+                    .arg(prop_style.as_cli_str())
+                    .arg("--output")
+                    .arg(&spritesheet_path)
+                    .arg("--frames-dir")
+                    .arg(&frames_dir)
+                    .arg("--meta")
+                    .arg(&spritesheet_meta_path)
+                    .arg("--frame-size")
+                    .arg(job.config.frame_size.to_string());
+            }
+            AssetKind::VfxFlipbook(preset) => {
+                cmd.arg("-b")
+                    .arg("-P")
+                    .arg(job.scripts.multi_asset_blender_script())
+                    .arg("--")
+                    .arg("--mode")
+                    .arg("vfx")
+                    .arg("--vfx-preset")
+                    .arg(preset.as_cli_str())
+                    .arg("--output")
+                    .arg(&spritesheet_path)
+                    .arg("--frames-dir")
+                    .arg(&frames_dir)
+                    .arg("--meta")
+                    .arg(&spritesheet_meta_path)
+                    .arg("--frame-size")
+                    .arg(job.config.frame_size.to_string());
+            }
+            _ => unreachable!(),
+        }
+
+        match run_streaming_command(cmd, "Stage 3 (Headless Blender)", cancel, tx, on_event) {
+            Ok(()) => {}
+            Err(StageError::Cancelled) => {
+                emit(tx, on_event, AppEvent::PipelineCancelled);
+                return;
+            }
+            Err(StageError::Failed(err)) => {
+                emit(
+                    tx,
+                    on_event,
+                    AppEvent::PipelineFailed {
+                        stage: "spritesheet".to_string(),
+                        error: err,
+                    },
+                );
+                return;
+            }
+        }
+
+        if !spritesheet_path.is_file() {
             emit(
                 tx,
                 on_event,
                 AppEvent::PipelineFailed {
                     stage: "spritesheet".to_string(),
-                    error: err,
+                    error: format!(
+                        "Stage 3 exited cleanly, but expected spritesheet '{}' was not created.",
+                        spritesheet_path.display()
+                    ),
                 },
             );
             return;
         }
-    }
 
-    if !spritesheet_path.is_file() {
-        emit(
-            tx,
-            on_event,
-            AppEvent::PipelineFailed {
-                stage: "spritesheet".to_string(),
-                error: format!(
-                    "Stage 3 exited cleanly, but expected spritesheet '{}' was not created.",
-                    spritesheet_path.display()
-                ),
-            },
-        );
-        return;
-    }
-
-    let mut parsed_meta = fs::read_to_string(&spritesheet_meta_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<SpritesheetMeta>(&raw).ok());
+        fs::read_to_string(&spritesheet_meta_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<SpritesheetMeta>(&raw).ok())
+    };
 
     // Optional pure-Rust Pixel-Art quantization, Oklab palette snap, and 1px outline pass
     if job.config.pixel_art.enabled
@@ -828,6 +1019,7 @@ fn preflight_validate(
     job: &PipelineJob,
     needs_stage1: bool,
     needs_stage2: bool,
+    needs_stage3_blender: bool,
 ) -> Result<(), (String, String)> {
     if needs_stage1 {
         if let BinaryStatus::Empty | BinaryStatus::NotFound(_) = job.config.validate_python_path() {
@@ -881,23 +1073,30 @@ fn preflight_validate(
         }
     }
 
-    if !job.config.validate_blender_path().is_valid() {
-        return Err((
-            "spritesheet".to_string(),
-            format!(
-                "Blender executable not found at '{}'. Configure Blender Binary in ⚙ Settings.",
-                job.config.blender_bin
-            ),
-        ));
-    }
-    if !job.scripts.blender_to_spritesheet.is_file() {
-        return Err((
-            "spritesheet".to_string(),
-            format!(
-                "Missing Stage 3 Blender script: '{}'",
-                job.scripts.blender_to_spritesheet.display()
-            ),
-        ));
+    if needs_stage3_blender {
+        if !job.config.validate_blender_path().is_valid() {
+            return Err((
+                "spritesheet".to_string(),
+                format!(
+                    "Blender executable not found at '{}'. Configure Blender Binary in ⚙ Settings.",
+                    job.config.blender_bin
+                ),
+            ));
+        }
+        let target_blender_script = if job.config.asset_kind == AssetKind::HumanoidCharacter {
+            job.scripts.blender_to_spritesheet.clone()
+        } else {
+            job.scripts.multi_asset_blender_script()
+        };
+        if !target_blender_script.is_file() {
+            return Err((
+                "spritesheet".to_string(),
+                format!(
+                    "Missing Stage 3 Blender script: '{}'",
+                    target_blender_script.display()
+                ),
+            ));
+        }
     }
 
     Ok(())

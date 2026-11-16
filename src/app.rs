@@ -9,6 +9,7 @@ use std::time::Duration;
 use eframe::{CreationContext, egui};
 use egui_model_viewer::ModelViewer;
 
+use crate::assets::{AssetKind, CreatureArchetype, PropAnimStyle, VfxPreset, classify_prompt_heuristic};
 use crate::config::{AppConfig, CameraMode, DEFAULT_CONFIG_FILE, ViewSide, expand_tilde};
 use crate::diagnostics::{DiagnosticReport, run_environment_diagnostics};
 use crate::llm::{LlmClient, LlmClientConfig};
@@ -24,6 +25,7 @@ use crate::state::{
     AppEvent, LlmConnectionState, LoadedImageAsset, LogBuffer, LogLevel, PipelineProgress,
     PipelineStage, SpritesheetMeta, StepState, decode_color_image,
 };
+use crate::ui::animation_player::SpritesheetViewportLayout;
 use crate::ui::project_panel::{
     ProjectDialogState, ProjectUiAction, pick_project_folder_or_file, show_new_project_modal,
     show_project_sidebar_card,
@@ -383,6 +385,7 @@ impl AssetWrightApp {
             .session
             .capture_from_viewports(&self.viewport_settings);
         if let Some(entry) = ws.active_asset_mut() {
+            entry.asset_kind = self.config.asset_kind;
             entry.raw_prompt = self.raw_prompt.clone();
             entry.refined_prompt = self.refined_prompt.clone();
             entry.flux_model_id = self.config.flux_model_id.clone();
@@ -423,6 +426,7 @@ impl AssetWrightApp {
             return;
         };
 
+        self.config.asset_kind = entry.asset_kind;
         self.raw_prompt = entry.raw_prompt.clone();
         self.refined_prompt = entry.refined_prompt.clone();
         self.config.flux_model_id = entry.flux_model_id.clone();
@@ -679,18 +683,42 @@ impl AssetWrightApp {
         });
     }
 
+    /// Spawns a background worker to classify `self.raw_prompt` into an [`AssetKind`] via Local LLM
+    /// (with instant offline heuristic fallback).
+    pub fn spawn_asset_classification(&mut self, ctx: egui::Context) {
+        let raw = self.raw_prompt.trim().to_string();
+        if raw.is_empty() || self.stage.is_busy() {
+            return;
+        }
+        // Apply fast heuristic immediately so UI responds in <1ms even while LLM verifies
+        self.config.asset_kind = classify_prompt_heuristic(&raw);
+        self.sync_ui_to_active_project_asset_and_save();
+
+        let llm_cfg = self.build_llm_client_config();
+        let tx = self.event_tx.clone();
+        thread::spawn(move || {
+            let detected = LlmClient::new(llm_cfg)
+                .map(|c| c.classify_asset_prompt(&raw))
+                .unwrap_or_else(|_| classify_prompt_heuristic(&raw));
+            let _ = tx.send(AppEvent::AssetKindClassified(detected));
+            ctx.request_repaint();
+        });
+    }
+
     /// Spawns a background worker to refine `self.raw_prompt` via the local LLM (SSE streaming).
     pub fn spawn_prompt_refinement(&mut self, ctx: egui::Context) {
         let raw = self.raw_prompt.trim().to_string();
         if raw.is_empty() || self.stage.is_busy() {
             return;
         }
+        let kind = self.config.asset_kind;
         self.stage = PipelineStage::RefiningPrompt;
         self.llm_thinking_chars = 0;
         self.logs.push(
             LogLevel::Stage,
             format!(
-                "Refining character prompt via Local LLM ({})...",
+                "Refining {} prompt via Local LLM ({})...",
+                kind.label(),
                 self.config.llm_base_url
             ),
         );
@@ -703,7 +731,7 @@ impl AssetWrightApp {
             let ctx_stream = ctx.clone();
             let outcome = LlmClient::new(llm_cfg)
                 .and_then(|client| {
-                    client.refine_character_prompt_streaming(&raw, move |upd| {
+                    client.refine_prompt_for_kind_streaming(&raw, kind, move |upd| {
                         let _ = tx_stream.send(AppEvent::PromptRefineStream(upd));
                         ctx_stream.request_repaint();
                     })
@@ -714,7 +742,7 @@ impl AssetWrightApp {
         });
     }
 
-    /// Launches the full 3-stage character generation pipeline (`Stage 1 -> Stage 2 -> Stage 3`).
+    /// Launches the full pipeline appropriate for `self.config.asset_kind`.
     pub fn spawn_full_generation(&mut self, ctx: egui::Context) {
         if self.stage.is_busy() {
             return;
@@ -722,17 +750,24 @@ impl AssetWrightApp {
         if self.refined_prompt.trim().is_empty() {
             self.refined_prompt = self.raw_prompt.trim().to_string();
         }
-        if self.refined_prompt.trim().is_empty() {
+        if self.config.asset_kind.uses_stage1_image() && self.refined_prompt.trim().is_empty() {
             self.logs.push(
                 LogLevel::Warn,
-                "Enter or refine a character prompt before clicking Generate.",
+                "Enter or refine an asset prompt before clicking Generate.",
             );
             return;
         }
 
         self.progress.reset();
-        self.progress.image_2d = StepState::Running;
-        self.stage = PipelineStage::GeneratingImage;
+        if self.config.asset_kind.uses_stage1_image() {
+            self.progress.image_2d = StepState::Running;
+            self.stage = PipelineStage::GeneratingImage;
+        } else {
+            self.progress.image_2d = StepState::Done { elapsed_secs: 0.0 };
+            self.progress.model_3d = StepState::Done { elapsed_secs: 0.0 };
+            self.progress.spritesheet = StepState::Running;
+            self.stage = PipelineStage::GeneratingSpritesheet;
+        }
         self.logs.push(
             LogLevel::Stage,
             "Starting full 3-stage character pipeline (FLUX.2 -> Hunyuan3D-2 -> Headless Blender)...",
@@ -1120,6 +1155,15 @@ impl AssetWrightApp {
                         self.llm_state = LlmConnectionState::Offline(err);
                     }
                 },
+                AppEvent::AssetKindClassified(detected) => {
+                    self.config.asset_kind = detected;
+                    self.persist_config();
+                    self.sync_ui_to_active_project_asset_and_save();
+                    self.logs.push(
+                        LogLevel::Stage,
+                        format!("Detected asset pipeline: {}", detected.label()),
+                    );
+                }
                 AppEvent::PromptRefineStream(upd) => {
                     self.llm_thinking_chars = upd.thinking_chars;
                     if !upd.preview_text.is_empty() {
@@ -1184,6 +1228,20 @@ impl AssetWrightApp {
                     elapsed_secs,
                 } => {
                     self.progress.active_subprogress = None;
+                    if !self.config.asset_kind.uses_stage2_3d()
+                        && matches!(self.progress.model_3d, StepState::Pending)
+                    {
+                        self.progress.model_3d = StepState::Done { elapsed_secs: 0.0 };
+                    }
+                    if let Some(ref m) = meta {
+                        if m.camera_mode == "parallax_4" {
+                            self.viewport_settings.spritesheet_layout =
+                                SpritesheetViewportLayout::ParallaxScroll;
+                        } else if m.camera_mode == "ui_nine_slice" {
+                            self.viewport_settings.spritesheet_layout =
+                                SpritesheetViewportLayout::SheetOnly;
+                        }
+                    }
                     self.progress.spritesheet = StepState::Done { elapsed_secs };
                     self.record_project_stage3_output(&path, meta.clone(), elapsed_secs);
                     self.load_spritesheet_from_file(ctx, path, meta);
@@ -1620,9 +1678,12 @@ impl AssetWrightApp {
                         ui.add_space(8.0);
 
                         // ---------------------------------------------------------
-                        // 1. Raw Character Prompt + Refine Button
+                        // 1. Asset Pipeline Category + Prompt & Refine Button
                         // ---------------------------------------------------------
-                        ui.strong("1. Main Character Prompt");
+                        self.render_asset_kind_selector(ui, is_busy);
+                        ui.add_space(6.0);
+
+                        ui.strong("1. Asset Prompt");
                         if ui
                             .add_enabled(
                                 !is_busy,
@@ -1630,7 +1691,7 @@ impl AssetWrightApp {
                                     .desired_rows(4)
                                     .desired_width(f32::INFINITY)
                                     .hint_text(
-                                        "Enter your main character idea (e.g., cute stylized monkey warrior in golden mukut crown and saffron dhoti)...",
+                                        "Describe your character, creature, 3D prop, 2D icon, seamless tileset, parallax background, VFX, or 9-slice UI frame...",
                                     ),
                             )
                             .changed()
@@ -1764,13 +1825,14 @@ impl AssetWrightApp {
 
                         ui.add_space(6.0);
                         let active_prompt_nonempty = !self.refined_prompt.trim().is_empty()
-                            || !self.raw_prompt.trim().is_empty();
+                            || !self.raw_prompt.trim().is_empty()
+                            || !self.config.asset_kind.uses_stage1_image();
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(
                                     !is_busy && active_prompt_nonempty,
                                     egui::Button::new(
-                                        egui::RichText::new("🚀 Generate Character").strong(),
+                                        egui::RichText::new("🚀 Generate Asset").strong(),
                                     )
                                     .min_size(egui::vec2(210.0, 32.0)),
                                 )
@@ -2235,6 +2297,114 @@ impl AssetWrightApp {
                     self.sync_ui_to_active_project_asset_and_save();
                 }
             });
+    }
+
+    fn render_asset_kind_selector(&mut self, ui: &mut egui::Ui, is_busy: bool) {
+        let mut kind_changed = false;
+        ui.horizontal(|ui| {
+            ui.strong("Asset Type:");
+            egui::ComboBox::from_id_salt("asset_kind_top_combo")
+                .selected_text(self.config.asset_kind.label())
+                .width(195.0)
+                .show_ui(ui, |ui| {
+                    for candidate in AssetKind::ALL_CATEGORIES {
+                        let is_sel = self.config.asset_kind.same_top_category(candidate);
+                        if ui.selectable_label(is_sel, candidate.label()).clicked() && !is_sel {
+                            self.config.asset_kind = candidate;
+                            kind_changed = true;
+                        }
+                    }
+                });
+
+            if ui
+                .add_enabled(!is_busy && !self.raw_prompt.trim().is_empty(), egui::Button::new("🧭 Auto"))
+                .on_hover_text("Auto-detect asset pipeline from your prompt using Local LLM + heuristics")
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.spawn_asset_classification(ctx);
+            }
+        });
+
+        match self.config.asset_kind {
+            AssetKind::CreatureMonster(mut arch) => {
+                ui.horizontal(|ui| {
+                    ui.label("Creature Rig:");
+                    egui::ComboBox::from_id_salt("creature_arch_combo")
+                        .selected_text(arch.label())
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            for opt in [
+                                CreatureArchetype::Quadruped,
+                                CreatureArchetype::WingedFlyer,
+                                CreatureArchetype::SlimeBlob,
+                            ] {
+                                if ui
+                                    .selectable_value(&mut arch, opt, opt.label())
+                                    .changed()
+                                {
+                                    self.config.asset_kind = AssetKind::CreatureMonster(arch);
+                                    kind_changed = true;
+                                }
+                            }
+                        });
+                });
+            }
+            AssetKind::Prop3D(mut pstyle) => {
+                ui.horizontal(|ui| {
+                    ui.label("Prop Bake:");
+                    egui::ComboBox::from_id_salt("prop_style_combo")
+                        .selected_text(pstyle.label())
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for opt in [
+                                PropAnimStyle::TurntableSpin,
+                                PropAnimStyle::HoverBob,
+                                PropAnimStyle::StateSequence,
+                                PropAnimStyle::MultiAngleStatic,
+                            ] {
+                                if ui
+                                    .selectable_value(&mut pstyle, opt, opt.label())
+                                    .changed()
+                                {
+                                    self.config.asset_kind = AssetKind::Prop3D(pstyle);
+                                    kind_changed = true;
+                                }
+                            }
+                        });
+                });
+            }
+            AssetKind::VfxFlipbook(mut preset) => {
+                ui.horizontal(|ui| {
+                    ui.label("VFX Preset:");
+                    egui::ComboBox::from_id_salt("vfx_preset_combo")
+                        .selected_text(preset.label())
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            for opt in [
+                                VfxPreset::SlashArc,
+                                VfxPreset::Explosion,
+                                VfxPreset::Campfire,
+                                VfxPreset::MagicBurst,
+                            ] {
+                                if ui
+                                    .selectable_value(&mut preset, opt, opt.label())
+                                    .changed()
+                                {
+                                    self.config.asset_kind = AssetKind::VfxFlipbook(preset);
+                                    kind_changed = true;
+                                }
+                            }
+                        });
+                });
+            }
+            _ => {}
+        }
+
+        if kind_changed {
+            self.persist_config();
+            self.sync_ui_to_active_project_asset_and_save();
+        }
     }
 }
 

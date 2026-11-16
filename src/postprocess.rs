@@ -5,8 +5,13 @@
 //!   and `1px` silhouette outline generation (`Dark1px` / `AdaptiveDark1px`).
 //! - Alpha bounding-box isolation & centered square RGBA framing.
 
+use std::fs;
+use std::path::Path;
+
 use image::{Rgba, RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
+
+use crate::state::{SpritesheetMeta, SpritesheetRowMeta};
 
 /// Outline style applied around opaque sprite silhouettes per grid cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -478,6 +483,344 @@ pub fn oklab_to_srgb([l_ok, a_ok, b_ok]: [f32; 3]) -> [u8; 3] {
     [linear_to_srgb(lr), linear_to_srgb(lg), linear_to_srgb(lb)]
 }
 
+/// Exports `icon_256.png`, `icon_128.png`, `icon_64.png`, and `icon_32.png` inside `out_dir/icons/`
+/// and packs a `4×1` showcase sheet (`256px` cells) for side-by-side multi-resolution UI inspection.
+pub fn build_icon_size_strip(
+    isolated_rgba: &RgbaImage,
+    out_dir: &Path,
+) -> Result<(RgbaImage, SpritesheetMeta), String> {
+    let icons_dir = out_dir.join("icons");
+    fs::create_dir_all(&icons_dir)
+        .map_err(|e| format!("Failed creating icons dir '{}': {e}", icons_dir.display()))?;
+
+    let clean = decontaminate_alpha_halo(&isolate_alpha_bbox_and_square(isolated_rgba, 8, 12));
+    let sizes = [256u32, 128, 64, 32];
+    let cell = 256u32;
+    let mut strip = RgbaImage::new(cell * (sizes.len() as u32), cell);
+    let mut names = Vec::with_capacity(sizes.len());
+
+    for (idx, &sz) in sizes.iter().enumerate() {
+        let resized = imageops::resize(&clean, sz, sz, imageops::FilterType::Lanczos3);
+        let out_file = icons_dir.join(format!("icon_{sz}.png"));
+        resized
+            .save(&out_file)
+            .map_err(|e| format!("Failed saving '{}': {e}", out_file.display()))?;
+
+        // Preview each icon upscaled with Nearest inside its `256x256` cell so pixel readability is obvious
+        let preview = imageops::resize(&resized, cell, cell, imageops::FilterType::Nearest);
+        imageops::replace(&mut strip, &preview, (idx as u32 * cell) as i64, 0);
+        names.push(format!("icon_{sz}"));
+    }
+
+    let meta = SpritesheetMeta {
+        frame_width: cell,
+        frame_height: cell,
+        columns: sizes.len() as u32,
+        camera_mode: "icon_pack".to_string(),
+        nine_slice_margins: None,
+        rows: vec![SpritesheetRowMeta {
+            name: "icons".to_string(),
+            frame_count: sizes.len() as u32,
+            frames: names,
+            sockets: Vec::new(),
+        }],
+    };
+    Ok((strip, meta))
+}
+
+/// Synthesizes a `4×4` **16-Tile Corner/Edge Autotile Sheet** (`tile_00`..`tile_15`) from a seamless
+/// base texture (`base_tile`), carving organic noisy transitions along unconnected NSEW edges
+/// (bitmask: `bit0=N, bit1=E, bit2=S, bit3=W`, where `15` = solid interior center tile).
+pub fn build_16_tile_autotile_sheet(
+    base_tile: &RgbaImage,
+    tile_px: u32,
+) -> (RgbaImage, SpritesheetMeta) {
+    let tp = tile_px.clamp(16, 512);
+    let base = imageops::resize(base_tile, tp, tp, imageops::FilterType::Lanczos3);
+    let cols = 4u32;
+    let rows = 4u32;
+    let mut atlas = RgbaImage::new(tp * cols, tp * rows);
+    let border_band = (tp as f32 * 0.22).max(3.0);
+
+    let mut row_metas = Vec::with_capacity(rows as usize);
+    for r in 0..rows {
+        let mut frame_names = Vec::with_capacity(cols as usize);
+        for c in 0..cols {
+            let mask = r * cols + c; // 0..16 NSEW connectivity bitmask
+            let has_n = (mask & 1) != 0;
+            let has_e = (mask & 2) != 0;
+            let has_s = (mask & 4) != 0;
+            let has_w = (mask & 8) != 0;
+
+            let mut cell_img = base.clone();
+            for y in 0..tp {
+                for x in 0..tp {
+                    let mut min_edge_dist = f32::MAX;
+                    if !has_n {
+                        min_edge_dist = min_edge_dist.min(y as f32);
+                    }
+                    if !has_s {
+                        min_edge_dist = min_edge_dist.min((tp - 1 - y) as f32);
+                    }
+                    if !has_w {
+                        min_edge_dist = min_edge_dist.min(x as f32);
+                    }
+                    if !has_e {
+                        min_edge_dist = min_edge_dist.min((tp - 1 - x) as f32);
+                    }
+
+                    if min_edge_dist < border_band {
+                        let jitter = tile_edge_noise(x, y, tp) * (border_band * 0.45);
+                        let effective = min_edge_dist - jitter;
+                        if effective < border_band * 0.35 {
+                            cell_img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+                        } else if effective < border_band * 0.62 {
+                            // Subtle darkened rim along exposed terrain edge
+                            let orig = *cell_img.get_pixel(x, y);
+                            cell_img.put_pixel(
+                                x,
+                                y,
+                                Rgba([
+                                    ((orig[0] as u16 * 58) / 100) as u8,
+                                    ((orig[1] as u16 * 58) / 100) as u8,
+                                    ((orig[2] as u16 * 62) / 100) as u8,
+                                    255,
+                                ]),
+                            );
+                        }
+                    }
+                }
+            }
+
+            imageops::replace(&mut atlas, &cell_img, (c * tp) as i64, (r * tp) as i64);
+            frame_names.push(format!("tile_{mask:02}"));
+        }
+        row_metas.push(SpritesheetRowMeta {
+            name: format!("autotile_r{r}"),
+            frame_count: cols,
+            frames: frame_names,
+            sockets: Vec::new(),
+        });
+    }
+
+    let meta = SpritesheetMeta {
+        frame_width: tp,
+        frame_height: tp,
+        columns: cols,
+        camera_mode: "autotile_16".to_string(),
+        nine_slice_margins: None,
+        rows: row_metas,
+    };
+    (atlas, meta)
+}
+
+fn tile_edge_noise(x: u32, y: u32, period: u32) -> f32 {
+    let wx = x % period.max(1);
+    let wy = y % period.max(1);
+    let h = wx
+        .wrapping_mul(374761393)
+        .wrapping_add(wy.wrapping_mul(668265263));
+    let h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+    ((h ^ (h >> 16)) & 0xffff) as f32 / 65535.0 - 0.35
+}
+
+/// Decomposes/builds 4 horizontal-loopable depth layers (`0_sky`, `1_far`, `2_mid`, `3_near`)
+/// inside `out_dir/layers/` and packs a `1×4` stacked sheet for live parallax scroll previewing.
+pub fn build_parallax_layers_from_vista(
+    vista: &RgbaImage,
+    out_dir: &Path,
+) -> Result<(RgbaImage, SpritesheetMeta), String> {
+    let layers_dir = out_dir.join("layers");
+    fs::create_dir_all(&layers_dir)
+        .map_err(|e| format!("Failed creating '{}': {e}", layers_dir.display()))?;
+
+    let lw = 512u32;
+    let lh = 256u32;
+    let base = make_horizontal_seamless(&imageops::resize(
+        vista,
+        lw,
+        lh,
+        imageops::FilterType::Lanczos3,
+    ));
+
+    let layer_names = ["0_sky", "1_far_vista", "2_midground", "3_foreground"];
+    let mut stacked = RgbaImage::new(lw, lh * 4);
+    let mut rows_meta = Vec::with_capacity(4);
+
+    for (idx, lname) in layer_names.iter().enumerate() {
+        let mut layer = RgbaImage::new(lw, lh);
+        for y in 0..lh {
+            let yn = y as f32 / lh as f32;
+            for x in 0..lw {
+                let xn = x as f32 / lw as f32;
+                let src = *base.get_pixel(x, y);
+                let px = match idx {
+                    0 => {
+                        // Opaque atmospheric sky gradient blended with upper vista palette
+                        let top = *base.get_pixel(x, (y / 2).min(lh - 1));
+                        Rgba([
+                            ((top[0] as f32 * 0.85 + 38.0).min(255.0)) as u8,
+                            ((top[1] as f32 * 0.88 + 42.0).min(255.0)) as u8,
+                            ((top[2] as f32 * 0.92 + 56.0).min(255.0)) as u8,
+                            255,
+                        ])
+                    }
+                    1 => {
+                        // Far horizon ridge (`yn > 0.36 + ridge_wave`) with atmospheric haze
+                        let ridge = 0.38
+                            + 0.08 * (xn * std::f32::consts::TAU * 2.0).sin()
+                            + 0.04 * (xn * std::f32::consts::TAU * 5.0).cos();
+                        if yn >= ridge {
+                            Rgba([
+                                ((src[0] as u16 * 70 + 70 * 30) / 100) as u8,
+                                ((src[1] as u16 * 72 + 82 * 28) / 100) as u8,
+                                ((src[2] as u16 * 78 + 110 * 22) / 100) as u8,
+                                255,
+                            ])
+                        } else {
+                            Rgba([0, 0, 0, 0])
+                        }
+                    }
+                    2 => {
+                        // Midground structures (`yn >= 0.54 + wave`)
+                        let silhouette = 0.56
+                            + 0.09 * (xn * std::f32::consts::TAU * 3.0 + 1.1).sin()
+                            + 0.04 * (xn * std::f32::consts::TAU * 7.0).sin();
+                        if yn >= silhouette {
+                            Rgba([src[0], src[1], src[2], 255])
+                        } else {
+                            Rgba([0, 0, 0, 0])
+                        }
+                    }
+                    _ => {
+                        // Near foreground silhouette (`yn >= 0.76 + detail`) darkened for contrast
+                        let fg = 0.77
+                            + 0.06 * (xn * std::f32::consts::TAU * 4.0 + 2.2).cos()
+                            + 0.03 * (xn * std::f32::consts::TAU * 9.0).sin();
+                        if yn >= fg {
+                            Rgba([
+                                ((src[0] as u16 * 52) / 100) as u8,
+                                ((src[1] as u16 * 52) / 100) as u8,
+                                ((src[2] as u16 * 58) / 100) as u8,
+                                255,
+                            ])
+                        } else {
+                            Rgba([0, 0, 0, 0])
+                        }
+                    }
+                };
+                layer.put_pixel(x, y, px);
+            }
+        }
+
+        let file_path = layers_dir.join(format!("{lname}.png"));
+        layer
+            .save(&file_path)
+            .map_err(|e| format!("Failed saving parallax layer '{}': {e}", file_path.display()))?;
+        imageops::replace(&mut stacked, &layer, 0, (idx as u32 * lh) as i64);
+        rows_meta.push(SpritesheetRowMeta {
+            name: (*lname).to_string(),
+            frame_count: 1,
+            frames: vec![(*lname).to_string()],
+            sockets: Vec::new(),
+        });
+    }
+
+    let meta = SpritesheetMeta {
+        frame_width: lw,
+        frame_height: lh,
+        columns: 1,
+        camera_mode: "parallax_4".to_string(),
+        nine_slice_margins: None,
+        rows: rows_meta,
+    };
+    Ok((stacked, meta))
+}
+
+fn make_horizontal_seamless(img: &RgbaImage) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let blend_w = (w / 8).max(2);
+    let mut out = img.clone();
+    for y in 0..h {
+        for bx in 0..blend_w {
+            let t = bx as f32 / blend_w as f32;
+            let left = *img.get_pixel(bx, y);
+            let right = *img.get_pixel(w - blend_w + bx, y);
+            let mixed = Rgba([
+                (left[0] as f32 * t + right[0] as f32 * (1.0 - t)).round() as u8,
+                (left[1] as f32 * t + right[1] as f32 * (1.0 - t)).round() as u8,
+                (left[2] as f32 * t + right[2] as f32 * (1.0 - t)).round() as u8,
+                left[3].max(right[3]),
+            ]);
+            out.put_pixel(bx, y, mixed);
+        }
+    }
+    out
+}
+
+/// Automatically detects 9-slice (`[left, right, top, bottom]`) pixel margins on an isolated
+/// rectangular UI panel/frame by measuring column-to-column and row-to-row L1 stability around
+/// the center stretch band.
+pub fn detect_nine_slice_margins(ui_img: &RgbaImage) -> [u32; 4] {
+    let (w, h) = ui_img.dimensions();
+    if w < 12 || h < 12 {
+        let m = (w.min(h) / 4).max(1);
+        return [m, m, m, m];
+    }
+
+    let mid_x = w / 2;
+    let mid_y = h / 2;
+
+    let col_diff = |x_a: u32, x_b: u32| -> f32 {
+        let mut total = 0u64;
+        for y in 0..h {
+            let pa = ui_img.get_pixel(x_a, y);
+            let pb = ui_img.get_pixel(x_b, y);
+            for ch in 0..4 {
+                total += (pa[ch] as i32 - pb[ch] as i32).unsigned_abs() as u64;
+            }
+        }
+        total as f32 / (h as f32 * 4.0)
+    };
+
+    let row_diff = |y_a: u32, y_b: u32| -> f32 {
+        let mut total = 0u64;
+        for x in 0..w {
+            let pa = ui_img.get_pixel(x, y_a);
+            let pb = ui_img.get_pixel(x, y_b);
+            for ch in 0..4 {
+                total += (pa[ch] as i32 - pb[ch] as i32).unsigned_abs() as u64;
+            }
+        }
+        total as f32 / (w as f32 * 4.0)
+    };
+
+    let tol = 6.0f32;
+    let mut left_stretch = mid_x;
+    while left_stretch > 2 && col_diff(left_stretch - 1, mid_x) <= tol {
+        left_stretch -= 1;
+    }
+    let mut right_stretch = mid_x;
+    while right_stretch + 2 < w && col_diff(right_stretch + 1, mid_x) <= tol {
+        right_stretch += 1;
+    }
+
+    let mut top_stretch = mid_y;
+    while top_stretch > 2 && row_diff(top_stretch - 1, mid_y) <= tol {
+        top_stretch -= 1;
+    }
+    let mut bottom_stretch = mid_y;
+    while bottom_stretch + 2 < h && row_diff(bottom_stretch + 1, mid_y) <= tol {
+        bottom_stretch += 1;
+    }
+
+    let left = left_stretch.clamp(w / 12, (w * 2) / 5);
+    let right = (w - 1 - right_stretch).clamp(w / 12, (w * 2) / 5);
+    let top = top_stretch.clamp(h / 12, (h * 2) / 5);
+    let bottom = (h - 1 - bottom_stretch).clamp(h / 12, (h * 2) / 5);
+    [left, right, top, bottom]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,5 +873,31 @@ mod tests {
         assert_eq!(sq.dimensions(), (28, 28));
         assert_eq!(sq.get_pixel(14, 14)[3], 255);
         assert_eq!(sq.get_pixel(0, 0)[3], 0);
+    }
+
+    #[test]
+    fn test_autotile_16_and_nine_slice_margin_detection() {
+        let base = RgbaImage::from_pixel(64, 64, Rgba([95, 165, 75, 255]));
+        let (sheet, meta) = build_16_tile_autotile_sheet(&base, 32);
+        assert_eq!(sheet.dimensions(), (128, 128));
+        assert_eq!(meta.columns, 4);
+        assert_eq!(meta.rows.len(), 4);
+        // Tile 15 (row 3, col 3 = all NSEW neighbors present) stays 100% solid in center & edges
+        assert_eq!(sheet.get_pixel(3 * 32 + 16, 3 * 32 + 1), &Rgba([95, 165, 75, 255]));
+        // Tile 0 (row 0, col 0 = isolated island) has transparent outer edge
+        assert_eq!(sheet.get_pixel(0, 0)[3], 0);
+
+        // Synthetic 64x48 UI frame with 10px ornate golden corners and uniform straight borders
+        let mut ui_frame = RgbaImage::from_pixel(64, 48, Rgba([30, 34, 46, 255]));
+        for y in 0..48 {
+            for x in 0..64 {
+                let in_corner = (x < 10 || x >= 54) && (y < 10 || y >= 38);
+                if in_corner {
+                    ui_frame.put_pixel(x, y, Rgba([245, 195, 70, 255]));
+                }
+            }
+        }
+        let margins = detect_nine_slice_margins(&ui_frame);
+        assert_eq!(margins, [10, 10, 10, 10]);
     }
 }

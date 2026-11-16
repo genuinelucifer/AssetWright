@@ -1,6 +1,7 @@
 //! Library crate for `assetwright`, exposing core state, UI, LLM, and pipeline modules.
 
 pub mod app;
+pub mod assets;
 pub mod config;
 pub mod diagnostics;
 pub mod llm;

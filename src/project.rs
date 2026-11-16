@@ -12,6 +12,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::assets::AssetKind;
 use crate::config::{AppConfig, CameraMode, ViewSide, default_animations_csv};
 use crate::pipeline::{
     CONCEPT_RAW_FILENAME, CONCEPT_RGBA_FILENAME, FRAMES_DIRNAME, MANIFEST_FILENAME,
@@ -145,6 +146,7 @@ impl ProjectSessionState {
 pub struct ProjectAssetEntry {
     pub id: String,
     pub name: String,
+    pub asset_kind: AssetKind,
     pub created_at: String,
     pub updated_at: String,
     pub raw_prompt: String,
@@ -182,6 +184,7 @@ impl Default for ProjectAssetEntry {
         Self {
             id: "main_character".to_string(),
             name: "Main Character".to_string(),
+            asset_kind: AssetKind::HumanoidCharacter,
             created_at: now.clone(),
             updated_at: now,
             raw_prompt: String::new(),
@@ -219,6 +222,7 @@ impl ProjectAssetEntry {
         Self {
             id,
             name,
+            asset_kind: AssetKind::HumanoidCharacter,
             created_at: now.clone(),
             updated_at: now,
             raw_prompt: String::new(),

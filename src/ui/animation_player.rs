@@ -22,6 +22,10 @@ pub enum SpritesheetViewportLayout {
     SheetOnly,
     /// Full-width live animation player only.
     PlayerOnly,
+    /// `3×3` seamless tile repeat preview for `SeamlessTileset` inspection.
+    TiledRepeat3x3,
+    /// Multi-layer live horizontal scrolling preview for `ParallaxBackground` inspection.
+    ParallaxScroll,
 }
 
 /// Stateful playback controller and game-feel overlay toggles for the 2D Sprite Animation Player.

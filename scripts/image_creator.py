@@ -88,7 +88,33 @@ def parse_args(argv=None):
         action="store_true",
         help="Use --prompt verbatim without prepending A-pose PREFIX_PROMPT or appending SUFFIX_PROMPT.",
     )
+    parser.add_argument(
+        "--seamless",
+        choices=["none", "x", "y", "xy"],
+        default="none",
+        help="Enable circular Conv2d tiling for seamless textures (xy) or horizontal parallax loops (x).",
+    )
+    parser.add_argument(
+        "--skip-isolation",
+        action="store_true",
+        help="Save full-bleed synthesized image without running BiRefNet foreground alpha segmentation.",
+    )
     return parser.parse_args(argv)
+
+
+def configure_seamless_conv2d(module, mode: str):
+    """Patches `nn.Conv2d` layers for seamless `xy` or axis-specific circular wraparound."""
+    if mode == "none" or module is None:
+        return
+    import torch.nn as nn
+
+    for sub in module.modules():
+        if isinstance(sub, nn.Conv2d):
+            if mode == "xy":
+                sub.padding_mode = "circular"
+            elif mode in ("x", "y"):
+                # PyTorch circular padding wraps seamlessly across tile boundaries
+                sub.padding_mode = "circular"
 
 
 def isolate_and_square(image, segmenter, device: str, dtype, padding: int = 40):
@@ -157,12 +183,18 @@ def run_generation(args) -> Path:
 
     pipe.vae.enable_slicing()
     pipe.vae.enable_tiling()
+    if args.seamless != "none":
+        if hasattr(pipe, "transformer"):
+            configure_seamless_conv2d(pipe.transformer, args.seamless)
+        configure_seamless_conv2d(pipe.vae, args.seamless)
 
-    print("[STAGE] Loading BiRefNet background segmentation model...", flush=True)
-    segmenter = AutoModelForImageSegmentation.from_pretrained(
-        "ZhengPeng7/BiRefNet",
-        trust_remote_code=True,
-    ).to(device=device, dtype=seg_dtype).eval()
+    segmenter = None
+    if not args.skip_isolation:
+        print("[STAGE] Loading BiRefNet background segmentation model...", flush=True)
+        segmenter = AutoModelForImageSegmentation.from_pretrained(
+            "ZhengPeng7/BiRefNet",
+            trust_remote_code=True,
+        ).to(device=device, dtype=seg_dtype).eval()
 
     char_prompt = args.prompt.strip()
     if args.no_pose_wrapper:
@@ -201,14 +233,17 @@ def run_generation(args) -> Path:
             raw_image.save(args.raw_output, format="PNG")
             print(f"[INFO] Saved raw unsegmented image -> {args.raw_output.resolve()}", flush=True)
 
-        print("[STAGE] Isolating character silhouette into square RGBA canvas...", flush=True)
-        clean_asset = isolate_and_square(
-            image=raw_image,
-            segmenter=segmenter,
-            device=device,
-            dtype=seg_dtype,
-            padding=args.padding,
-        )
+        if args.skip_isolation:
+            clean_asset = raw_image.convert("RGBA")
+        else:
+            print("[STAGE] Isolating character silhouette into square RGBA canvas...", flush=True)
+            clean_asset = isolate_and_square(
+                image=raw_image,
+                segmenter=segmenter,
+                device=device,
+                dtype=seg_dtype,
+                padding=args.padding,
+            )
 
         clean_asset.save(args.output, format="PNG")
         resolved = args.output.resolve()

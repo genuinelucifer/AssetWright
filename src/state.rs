@@ -178,6 +178,8 @@ pub struct SpritesheetMeta {
     pub columns: u32,
     #[serde(default = "default_camera_mode_str")]
     pub camera_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nine_slice_margins: Option<[u32; 4]>,
     pub rows: Vec<SpritesheetRowMeta>,
 }
 
@@ -188,6 +190,7 @@ impl Default for SpritesheetMeta {
             frame_height: 256,
             columns: 6,
             camera_mode: default_camera_mode_str(),
+            nine_slice_margins: None,
             rows: vec![
                 SpritesheetRowMeta {
                     name: "walk".to_string(),
@@ -226,6 +229,7 @@ pub struct LoadedImageAsset {
 pub enum AppEvent {
     Log(LogLevel, String),
     LlmHealthResult(Result<Vec<String>, String>),
+    AssetKindClassified(crate::assets::AssetKind),
     PromptRefineStream(LlmStreamUpdate),
     PromptRefined(Result<String, String>),
     StageStarted(PipelineStage),

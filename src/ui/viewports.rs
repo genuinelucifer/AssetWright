@@ -441,6 +441,30 @@ pub fn show_spritesheet_viewport(
                     }
                     if active_display_asset.is_some() {
                         ui.separator();
+                        if meta.camera_mode == "parallax_4" {
+                            let is_par = vp_settings.spritesheet_layout
+                                == SpritesheetViewportLayout::ParallaxScroll;
+                            if ui
+                                .selectable_label(is_par, "🌄 Parallax")
+                                .on_hover_text("Live multi-speed scrolling parallax layer preview")
+                                .clicked()
+                            {
+                                vp_settings.spritesheet_layout =
+                                    SpritesheetViewportLayout::ParallaxScroll;
+                            }
+                        }
+                        if meta.camera_mode == "autotile_16" {
+                            let is_tile = vp_settings.spritesheet_layout
+                                == SpritesheetViewportLayout::TiledRepeat3x3;
+                            if ui
+                                .selectable_label(is_tile, "🔁 3×3 Tile")
+                                .on_hover_text("Inspect seamless center tile repeated 3×3 with zero borders")
+                                .clicked()
+                            {
+                                vp_settings.spritesheet_layout =
+                                    SpritesheetViewportLayout::TiledRepeat3x3;
+                            }
+                        }
                         for (mode, label, tip) in [
                             (
                                 SpritesheetViewportLayout::PlayerOnly,
@@ -521,6 +545,12 @@ pub fn show_spritesheet_viewport(
                             vp_settings.spritesheet_checkerboard,
                         );
                     }
+                    SpritesheetViewportLayout::TiledRepeat3x3 => {
+                        render_tiled_repeat_preview(ui, img, meta);
+                    }
+                    SpritesheetViewportLayout::ParallaxScroll => {
+                        render_parallax_scroll_preview(ui, img, meta);
+                    }
                 }
             } else {
                 let (canvas_rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
@@ -589,10 +619,144 @@ fn render_spritesheet_sheet_canvas(
     if vp_settings.spritesheet_show_grid {
         paint_spritesheet_grid(&clipped, draw_rect, meta);
     }
+    if let Some([ml, mr, mt, mb]) = meta.nine_slice_margins {
+        paint_nine_slice_guides(&clipped, draw_rect, meta.frame_width, meta.frame_height, [ml, mr, mt, mb]);
+    }
     response.on_hover_text(format!(
         "{}\nScroll: Zoom • Drag: Pan • Double-click: Fit",
         img.path.display()
     ));
+
+    painter.rect_stroke(
+        canvas_rect,
+        6.0,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn paint_nine_slice_guides(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    fw: u32,
+    fh: u32,
+    [ml, mr, mt, mb]: [u32; 4],
+) {
+    let fw = fw.max(1) as f32;
+    let fh = fh.max(1) as f32;
+    let lx = rect.left() + (ml as f32 / fw) * rect.width();
+    let rx = rect.right() - (mr as f32 / fw) * rect.width();
+    let ty = rect.top() + (mt as f32 / fh) * rect.height();
+    let by = rect.bottom() - (mb as f32 / fh) * rect.height();
+
+    let stroke = egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(255, 195, 65, 210));
+    painter.line_segment([egui::pos2(lx, rect.top()), egui::pos2(lx, rect.bottom())], stroke);
+    painter.line_segment([egui::pos2(rx, rect.top()), egui::pos2(rx, rect.bottom())], stroke);
+    painter.line_segment([egui::pos2(rect.left(), ty), egui::pos2(rect.right(), ty)], stroke);
+    painter.line_segment([egui::pos2(rect.left(), by), egui::pos2(rect.right(), by)], stroke);
+
+    let badge = format!("9-Slice L:{ml} R:{mr} T:{mt} B:{mb}");
+    let galley = painter.layout_no_wrap(
+        badge,
+        egui::FontId::proportional(11.0),
+        egui::Color32::from_rgb(255, 225, 130),
+    );
+    let pos = egui::pos2(rect.left() + 6.0, rect.bottom() - galley.size().y - 8.0);
+    painter.rect_filled(
+        egui::Rect::from_min_size(pos, galley.size() + egui::vec2(8.0, 4.0)),
+        3.0,
+        egui::Color32::from_rgba_unmultiplied(20, 18, 14, 200),
+    );
+    painter.galley(pos + egui::vec2(4.0, 2.0), galley, egui::Color32::WHITE);
+}
+
+fn render_tiled_repeat_preview(
+    ui: &mut egui::Ui,
+    img: &LoadedImageAsset,
+    meta: &SpritesheetMeta,
+) {
+    let avail = ui.available_size().max(egui::vec2(32.0, 32.0));
+    let (canvas_rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+    let painter = ui.painter_at(canvas_rect);
+    painter.rect_filled(canvas_rect, 6.0, ui.visuals().extreme_bg_color);
+
+    let inner = canvas_rect.shrink(8.0);
+    let board = fit_aspect_rect(inner, 1.0, 1.0);
+    let clipped = painter.with_clip_rect(inner);
+
+    // For a 4x4 16-tile autotile sheet, tile 15 (bottom-right: col 3, row 3) is the solid seamless tile
+    let uv = if meta.columns >= 4 && meta.rows.len() >= 4 {
+        egui::Rect::from_min_max(egui::pos2(0.75, 0.75), egui::pos2(1.0, 1.0))
+    } else {
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+    };
+
+    let cell_w = board.width() / 3.0;
+    let cell_h = board.height() / 3.0;
+    for r in 0..3 {
+        for c in 0..3 {
+            let dst = egui::Rect::from_min_size(
+                egui::pos2(board.left() + c as f32 * cell_w, board.top() + r as f32 * cell_h),
+                egui::vec2(cell_w, cell_h),
+            );
+            clipped.image(img.texture.id(), dst, uv, egui::Color32::WHITE);
+        }
+    }
+    painter.rect_stroke(
+        canvas_rect,
+        6.0,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn render_parallax_scroll_preview(
+    ui: &mut egui::Ui,
+    img: &LoadedImageAsset,
+    meta: &SpritesheetMeta,
+) {
+    let now = ui.input(|i| i.time);
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
+
+    let avail = ui.available_size().max(egui::vec2(32.0, 32.0));
+    let (canvas_rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+    let painter = ui.painter_at(canvas_rect);
+    painter.rect_filled(canvas_rect, 6.0, ui.visuals().extreme_bg_color);
+
+    let inner = canvas_rect.shrink(6.0);
+    let view_rect = fit_aspect_rect(inner, meta.frame_width as f32, meta.frame_height as f32);
+    let clipped = painter.with_clip_rect(view_rect);
+
+    let num_layers = meta.rows.len().max(1);
+    let speeds = [0.06f64, 0.16, 0.34, 0.62];
+    for idx in 0..num_layers {
+        let v0 = idx as f32 / num_layers as f32;
+        let v1 = (idx + 1) as f32 / num_layers as f32;
+        let spd = speeds.get(idx).copied().unwrap_or(0.5);
+        let offset = ((now * spd) % 1.0) as f32;
+        let split_x = view_rect.left() + (1.0 - offset) * view_rect.width();
+
+        let left_part = egui::Rect::from_min_max(view_rect.min, egui::pos2(split_x, view_rect.bottom()));
+        let right_part = egui::Rect::from_min_max(egui::pos2(split_x, view_rect.top()), view_rect.max);
+
+        if left_part.width() > 0.5 {
+            clipped.image(
+                img.texture.id(),
+                left_part,
+                egui::Rect::from_min_max(egui::pos2(offset, v0), egui::pos2(1.0, v1)),
+                egui::Color32::WHITE,
+            );
+        }
+        if right_part.width() > 0.5 {
+            clipped.image(
+                img.texture.id(),
+                right_part,
+                egui::Rect::from_min_max(egui::pos2(0.0, v0), egui::pos2(offset, v1)),
+                egui::Color32::WHITE,
+            );
+        }
+    }
 
     painter.rect_stroke(
         canvas_rect,

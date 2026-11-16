@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::assets::AssetKind;
 use crate::postprocess::PixelArtConfig;
 
 /// Default filename for persisted workspace settings.
@@ -137,6 +138,8 @@ pub struct AppConfig {
     pub inference_steps: u32,
     /// Classifier-free guidance scale for FLUX.2.
     pub guidance_scale: f32,
+    /// Active asset pipeline category (`HumanoidCharacter`, `CreatureMonster`, `Prop3D`, `ItemIcon2D`, etc.).
+    pub asset_kind: AssetKind,
     /// Orthographic camera side for Blender spritesheet rendering.
     pub view_side: ViewSide,
     /// Multi-angle camera projection mode (`side`, `topdown4`, `iso4`, `iso8`).
@@ -172,6 +175,7 @@ impl Default for AppConfig {
             seed: 42,
             inference_steps: 28,
             guidance_scale: 4.0,
+            asset_kind: AssetKind::HumanoidCharacter,
             view_side: ViewSide::Left,
             camera_mode: CameraMode::Side,
             animations_csv: default_animations_csv(),

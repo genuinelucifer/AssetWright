@@ -8,6 +8,8 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::assets::{AssetKind, classify_prompt_heuristic, parse_llm_classification_token};
+
 /// System prompt engineered to produce character descriptions compatible with:
 /// 1. `FLUX.2` + `PREFIX_PROMPT` / `SUFFIX_PROMPT` (strict symmetrical 45-deg A-pose, unlit albedo)
 /// 2. `BiRefNet` silhouette alpha segmentation
@@ -293,6 +295,20 @@ impl LlmClient {
     pub fn refine_character_prompt_streaming<F>(
         &self,
         raw_prompt: &str,
+        on_update: F,
+    ) -> Result<String, LlmError>
+    where
+        F: FnMut(LlmStreamUpdate),
+    {
+        self.refine_prompt_for_kind_streaming(raw_prompt, AssetKind::HumanoidCharacter, on_update)
+    }
+
+    /// Streams category-aware prompt refinement tailored to `asset_kind` (`HumanoidCharacter`,
+    /// `CreatureMonster`, `Prop3D`, `ItemIcon2D`, `SeamlessTileset`, `ParallaxBackground`, `UiNineSlice`).
+    pub fn refine_prompt_for_kind_streaming<F>(
+        &self,
+        raw_prompt: &str,
+        asset_kind: AssetKind,
         mut on_update: F,
     ) -> Result<String, LlmError>
     where
@@ -306,7 +322,7 @@ impl LlmClient {
             messages: vec![
                 ChatMessage {
                     role: "system",
-                    content: CHARACTER_REFINEMENT_SYSTEM_PROMPT,
+                    content: asset_kind.llm_refinement_system_prompt(),
                 },
                 ChatMessage {
                     role: "user",
@@ -362,6 +378,50 @@ impl LlmClient {
 
         let reader = BufReader::new(resp);
         parse_sse_lines(reader.lines(), &mut on_update)
+    }
+
+    /// Classifies `raw_prompt` into the best matching [`AssetKind`] via the local LLM,
+    /// falling back gracefully to [`classify_prompt_heuristic`] when the LLM is unreachable.
+    pub fn classify_asset_prompt(&self, raw_prompt: &str) -> AssetKind {
+        let Ok(model) = self.resolve_active_model() else {
+            return classify_prompt_heuristic(raw_prompt);
+        };
+        let url = format!("{}/chat/completions", self.cfg.normalized_base_url());
+        let sys_prompt = "Classify the user's 2D game asset prompt into EXACTLY ONE category token from: humanoid, quadruped, flyer, slime, prop, icon, tileset, parallax, vfx, ui. Reply with ONLY that single lowercase word.";
+
+        let payload = ChatCompletionRequest {
+            model: &model,
+            messages: vec![
+                ChatMessage {
+                    role: "system",
+                    content: sys_prompt,
+                },
+                ChatMessage {
+                    role: "user",
+                    content: raw_prompt.trim(),
+                },
+            ],
+            temperature: 0.0,
+            max_tokens: 256,
+            stream: None,
+        };
+
+        let Ok(resp) = self.http.post(&url).json(&payload).send() else {
+            return classify_prompt_heuristic(raw_prompt);
+        };
+        if !resp.status().is_success() {
+            return classify_prompt_heuristic(raw_prompt);
+        }
+        let Ok(parsed) = resp.json::<ChatCompletionResponse>() else {
+            return classify_prompt_heuristic(raw_prompt);
+        };
+        let raw_token = parsed
+            .choices
+            .into_iter()
+            .find_map(|c| c.message.content)
+            .unwrap_or_default();
+        let cleaned = sanitize_refined_prompt(&raw_token);
+        parse_llm_classification_token(&cleaned, raw_prompt)
     }
 }
 
