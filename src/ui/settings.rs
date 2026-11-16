@@ -4,6 +4,7 @@ use eframe::egui;
 
 use crate::config::{AppConfig, BinaryStatus};
 use crate::diagnostics::{DiagnosticReport, DiagnosticStatus};
+use crate::isolate::IsolationBackend;
 use crate::state::LlmConnectionState;
 
 /// Action triggered inside the Settings window that the parent app should handle.
@@ -13,6 +14,7 @@ pub struct SettingsAction {
     pub theme_changed: bool,
     pub test_llm_clicked: bool,
     pub run_diagnostics_clicked: bool,
+    pub unload_vram_clicked: bool,
 }
 
 /// Renders the `⚙ Settings` floating window when `open` is `true`.
@@ -283,6 +285,56 @@ pub fn show_settings_window(
                     {
                         action.config_changed = true;
                     }
+                    ui.end_row();
+
+                    ui.label("Isolation Backend:").on_hover_text(
+                        "Choose between neural Python BiRefNet segmentation or zero-VRAM <5ms pure-Rust Oklab studio flood-fill.",
+                    );
+                    egui::ComboBox::from_id_salt("settings_isolation_backend_combo")
+                        .selected_text(config.isolation_backend.label())
+                        .width(340.0)
+                        .show_ui(ui, |ui| {
+                            for b in [
+                                IsolationBackend::PythonBiRefNet,
+                                IsolationBackend::NativeRustStudioFlood,
+                            ] {
+                                if ui
+                                    .selectable_value(&mut config.isolation_backend, b, b.label())
+                                    .changed()
+                                {
+                                    action.config_changed = true;
+                                }
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Warm VRAM Daemon:").on_hover_text(
+                        "Keep FLUX.2, BiRefNet, and Hunyuan3D-2 resident in unified/GPU memory across runs via worker_daemon.py.",
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .checkbox(&mut config.keep_models_warm, "🔥 Keep Models Warm")
+                            .changed()
+                        {
+                            action.config_changed = true;
+                        }
+                        if config.keep_models_warm {
+                            ui.label("Idle Unload (s):");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut config.warm_idle_unload_secs)
+                                        .speed(15)
+                                        .range(0..=7200),
+                                )
+                                .changed()
+                            {
+                                action.config_changed = true;
+                            }
+                            if ui.small_button("🧹 Unload Now").clicked() {
+                                action.unload_vram_clicked = true;
+                            }
+                        }
+                    });
                     ui.end_row();
                 });
 

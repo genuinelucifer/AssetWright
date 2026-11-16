@@ -13,12 +13,17 @@ use egui_model_viewer::ModelViewer;
 use crate::art_director::{AssetPackPlan, GamePitchRequest};
 use crate::assets::{AssetKind, CreatureArchetype, PropAnimStyle, VfxPreset, classify_prompt_heuristic};
 use crate::config::{AppConfig, CameraMode, DEFAULT_CONFIG_FILE, ViewSide, expand_tilde};
+use crate::daemon::WarmWorkerManager;
 use crate::diagnostics::{DiagnosticReport, run_environment_diagnostics};
+use crate::exporters::{
+    ExportError, ExportFormat, ExportSummary, SingleAssetExportInput, export_project_bundle,
+    export_single_asset,
+};
 use crate::llm::{LlmClient, LlmClientConfig};
 use crate::pipeline::{
     CONCEPT_RAW_FILENAME, MANIFEST_FILENAME, NORMAL_SPRITESHEET_FILENAME, PipelineCancelHandle,
     PipelineExecutionMode, PipelineJob, PipelineScripts, RecentRunEntry, RunManifest,
-    discover_recent_runs, open_directory_in_file_manager, spawn_pipeline_worker,
+    discover_recent_runs, open_directory_in_file_manager, slugify_prompt, spawn_pipeline_worker,
 };
 use crate::postprocess::{OutlineMode, PalettePreset};
 use crate::progress::ProgressMetrics;
@@ -31,6 +36,7 @@ use crate::ui::animation_player::SpritesheetViewportLayout;
 use crate::ui::art_director_panel::{
     ArtDirectorDialogState, ArtDirectorUiAction, show_art_director_window,
 };
+use crate::ui::export_panel::{ExportDialogState, ExportUiAction, show_export_window};
 use crate::ui::project_panel::{
     ProjectDialogState, ProjectUiAction, pick_project_folder_or_file, show_new_project_modal,
     show_project_sidebar_card,
@@ -87,6 +93,8 @@ pub struct AssetWrightApp {
     pending_project_texture_sync: bool,
 
     art_director_dialog: ArtDirectorDialogState,
+    export_dialog: ExportDialogState,
+    warm_daemon: WarmWorkerManager,
     workspace_tab: WorkspaceTab,
     scene_composer: SceneComposerState,
     scene_entries_cache: Vec<SceneSpriteEntry>,
@@ -125,7 +133,7 @@ impl AssetWrightApp {
         let (event_tx, event_rx) = mpsc::channel();
 
         let mut logs = LogBuffer::default();
-        logs.push(LogLevel::Info, "Initialized AssetWright v0.1.");
+        logs.push(LogLevel::Info, "Initialized AssetWright v0.2.");
         logs.push(
             LogLevel::Info,
             format!("Python venv path: {}", config.python_venv_path),
@@ -163,6 +171,8 @@ impl AssetWrightApp {
             active_pipeline_asset_id: None,
             pending_project_texture_sync: false,
             art_director_dialog: ArtDirectorDialogState::default(),
+            export_dialog: ExportDialogState::default(),
+            warm_daemon: WarmWorkerManager::new(),
             workspace_tab: WorkspaceTab::AssetStudio,
             scene_composer: SceneComposerState::default(),
             scene_entries_cache: Vec::new(),
@@ -411,6 +421,139 @@ impl AssetWrightApp {
         }
 
         Ok(queued_ids)
+    }
+
+    /// Returns the OS PID of the persistent warm-VRAM Python daemon if currently running.
+    pub fn warm_daemon_pid(&self) -> Option<u32> {
+        self.warm_daemon.active_pid()
+    }
+
+    /// Explicitly unloads cached models inside the warm daemon (or shuts it down if `keep_models_warm` is false).
+    pub fn unload_warm_vram(&mut self) -> usize {
+        match self.warm_daemon.unload_vram() {
+            Ok(n) => {
+                self.logs.push(
+                    LogLevel::Info,
+                    format!("Unloaded {n} cached model(s) from warm worker VRAM."),
+                );
+                n
+            }
+            Err(err) => {
+                self.logs
+                    .push(LogLevel::Warn, format!("Warm daemon unload warning: {err}"));
+                0
+            }
+        }
+    }
+
+    /// Shuts down the persistent warm-VRAM worker process cleanly.
+    pub fn shutdown_warm_daemon(&self) {
+        self.warm_daemon.shutdown();
+    }
+
+    /// Exports the currently loaded spritesheet asset into `<dest_root>/<engine>/` across `formats`.
+    pub fn export_active_asset_to_dir(
+        &mut self,
+        formats: &[ExportFormat],
+        dest_root: &Path,
+        default_fps: f32,
+    ) -> Result<ExportSummary, ExportError> {
+        let sheet_path = self
+            .spritesheet_asset
+            .as_ref()
+            .map(|a| a.path.clone())
+            .or_else(|| {
+                let ws = self.project.as_ref()?;
+                let rel = ws.active_asset()?.spritesheet_png.as_deref()?;
+                let p = ws.resolve_rel_path(rel);
+                p.is_file().then_some(p)
+            })
+            .ok_or_else(|| {
+                ExportError::MissingSpritesheet(
+                    "Generate or load a spritesheet before exporting.".to_string(),
+                )
+            })?;
+
+        let norm_path = self
+            .normal_spritesheet_asset
+            .as_ref()
+            .map(|a| a.path.clone())
+            .or_else(|| {
+                let ws = self.project.as_ref()?;
+                let rel = ws.active_asset()?.normal_spritesheet_png.as_deref()?;
+                let p = ws.resolve_rel_path(rel);
+                p.is_file().then_some(p)
+            });
+
+        let (slug, display_name) = match self.project.as_ref().and_then(|w| w.active_asset()) {
+            Some(entry) => (entry.id.clone(), entry.name.clone()),
+            None => {
+                let s = slugify_prompt(
+                    if !self.raw_prompt.trim().is_empty() {
+                        &self.raw_prompt
+                    } else {
+                        "sprite"
+                    },
+                    32,
+                );
+                (s.clone(), s)
+            }
+        };
+
+        let input = SingleAssetExportInput {
+            slug,
+            display_name,
+            kind: self.config.asset_kind,
+            spritesheet_png: &sheet_path,
+            normal_png: norm_path.as_deref(),
+            meta: &self.spritesheet_meta,
+            default_fps,
+        };
+
+        let mut all_written = Vec::new();
+        for &fmt in formats {
+            let sub = dest_root.join(fmt.subfolder_name());
+            let s = export_single_asset(&input, fmt, &sub)?;
+            all_written.extend(s.written_files);
+        }
+
+        let summary = ExportSummary {
+            output_root: dest_root.to_path_buf(),
+            written_files: all_written,
+        };
+        self.logs.push(
+            LogLevel::Stage,
+            format!(
+                "Exported {} file(s) to {}",
+                summary.written_files.len(),
+                dest_root.display()
+            ),
+        );
+        Ok(summary)
+    }
+
+    /// Exports every completed asset inside the open [`ProjectWorkspace`] into `<dest_root>/<engine>/`.
+    pub fn export_open_project_bundle(
+        &mut self,
+        formats: &[ExportFormat],
+        dest_root: &Path,
+        default_fps: f32,
+    ) -> Result<ExportSummary, ExportError> {
+        let Some(ref ws) = self.project else {
+            return Err(ExportError::MissingSpritesheet(
+                "No project workspace is currently open.".to_string(),
+            ));
+        };
+        let summary = export_project_bundle(ws, formats, dest_root, default_fps)?;
+        self.logs.push(
+            LogLevel::Stage,
+            format!(
+                "Exported full project bundle ({} files) to {}",
+                summary.written_files.len(),
+                dest_root.display()
+            ),
+        );
+        Ok(summary)
     }
 
     /// Switches the active asset inside the currently open project.
@@ -730,6 +873,47 @@ impl AssetWrightApp {
             self.logs.push(LogLevel::Error, err.to_string());
         }
 
+        let mut exp_action = ExportUiAction::default();
+        show_export_window(
+            &ctx,
+            &mut self.export_dialog,
+            self.spritesheet_asset.is_some(),
+            self.project.is_some(),
+            &mut exp_action,
+        );
+        if let Some((fmts, dest, fps)) = exp_action.export_active_asset {
+            let expanded = expand_tilde(&dest.to_string_lossy());
+            match self.export_active_asset_to_dir(&fmts, &expanded, fps) {
+                Ok(sum) => {
+                    self.export_dialog.last_status = Some(format!(
+                        "✓ Wrote {} file(s) to {}",
+                        sum.written_files.len(),
+                        expanded.display()
+                    ));
+                }
+                Err(e) => {
+                    self.export_dialog.last_status = Some(format!("✗ {e}"));
+                    self.logs.push(LogLevel::Error, e.to_string());
+                }
+            }
+        }
+        if let Some((fmts, dest, fps)) = exp_action.export_entire_project {
+            let expanded = expand_tilde(&dest.to_string_lossy());
+            match self.export_open_project_bundle(&fmts, &expanded, fps) {
+                Ok(sum) => {
+                    self.export_dialog.last_status = Some(format!(
+                        "✓ Exported project bundle ({} files) to {}",
+                        sum.written_files.len(),
+                        expanded.display()
+                    ));
+                }
+                Err(e) => {
+                    self.export_dialog.last_status = Some(format!("✗ {e}"));
+                    self.logs.push(LogLevel::Error, e.to_string());
+                }
+            }
+        }
+
         let settings_action = show_settings_window(
             &ctx,
             &mut self.settings_open,
@@ -742,9 +926,15 @@ impl AssetWrightApp {
             Self::apply_theme(&ctx, self.config.dark_mode);
         }
         if settings_action.config_changed {
+            if !self.config.keep_models_warm {
+                self.warm_daemon.shutdown();
+            }
             self.persist_config();
             self.sync_ui_to_active_project_asset_and_save();
             self.refresh_recent_runs();
+        }
+        if settings_action.unload_vram_clicked {
+            let _ = self.unload_warm_vram();
         }
         if settings_action.test_llm_clicked {
             self.spawn_llm_health_check(ctx.clone());
@@ -1068,6 +1258,7 @@ impl AssetWrightApp {
             mode,
             target_asset_dir,
             write_legacy_manifest,
+            warm_daemon: Some(self.warm_daemon.clone()),
         };
         let tx = self.event_tx.clone();
         let _ = spawn_pipeline_worker(job, fresh_cancel, tx, move || {
@@ -1705,6 +1896,26 @@ impl AssetWrightApp {
                     .clicked()
                 {
                     self.art_director_dialog.open = true;
+                }
+
+                if ui
+                    .button("📦 Export")
+                    .on_hover_text("Export ready-to-use bundles for Godot 4, Bevy, Aseprite, Tiled, TexturePacker, or Unity")
+                    .clicked()
+                {
+                    if let Some(ref ws) = self.project {
+                        let parent = ws.root_dir().parent().unwrap_or(Path::new("."));
+                        let fname = ws
+                            .root_dir()
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("project");
+                        self.export_dialog.target_dir = parent
+                            .join(format!("{fname}_exports"))
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                    self.export_dialog.open = true;
                 }
 
                 if self.batch_total > 0 && (self.stage.is_busy() || !self.batch_queue.is_empty()) {
@@ -2729,6 +2940,7 @@ impl eframe::App for AssetWrightApp {
 impl Drop for AssetWrightApp {
     fn drop(&mut self) {
         self.cancel_handle.cancel();
+        self.warm_daemon.shutdown();
     }
 }
 

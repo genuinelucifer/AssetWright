@@ -21,6 +21,8 @@ use crate::config::{
     AppConfig, BinaryStatus, CameraMode, ViewSide, default_animations_csv, expand_tilde,
     resolve_python_path,
 };
+use crate::daemon::{DaemonError, WarmImageGenRequest, WarmImageTo3DRequest, WarmWorkerManager};
+use crate::isolate::{IsolationBackend, isolate_file_native_rust};
 use crate::postprocess::{
     apply_pixel_art_to_sheet, build_16_tile_autotile_sheet, build_icon_size_strip,
     build_parallax_layers_from_vista, detect_nine_slice_margins, isolate_alpha_bbox_and_square,
@@ -70,6 +72,17 @@ impl PipelineScripts {
         }
         detect_scripts_root().join("blender_multi_asset.py")
     }
+
+    /// Resolves `worker_daemon.py` alongside `image_creator` or inside `scripts/`.
+    pub fn worker_daemon_script(&self) -> PathBuf {
+        if let Some(parent) = self.image_creator.parent() {
+            let sibling = parent.join("worker_daemon.py");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+        detect_scripts_root().join("worker_daemon.py")
+    }
 }
 
 fn detect_scripts_root() -> PathBuf {
@@ -116,6 +129,8 @@ pub struct PipelineJob {
     /// Whether to write a standalone `manifest.json` inside the run directory (`true` in Scratch
     /// Mode, `false` in Project Mode where `assetwright.json` is the single config file).
     pub write_legacy_manifest: bool,
+    /// Optional persistent warm-VRAM Python worker handle (`Phase 6.2`).
+    pub warm_daemon: Option<WarmWorkerManager>,
 }
 
 /// Persistent JSON manifest stored inside `<output_dir>/<run_id>/manifest.json`.
@@ -366,8 +381,9 @@ pub fn spawn_pipeline_worker<F>(
 where
     F: Fn() + Send + Sync + 'static,
 {
+    let shared_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(on_event);
     thread::spawn(move || {
-        execute_pipeline_blocking(job, &cancel, &event_tx, &on_event);
+        execute_pipeline_blocking(job, &cancel, &event_tx, &shared_wake);
     })
 }
 
@@ -376,20 +392,18 @@ enum StageError {
     Failed(String),
 }
 
-fn emit<F: Fn()>(tx: &Sender<AppEvent>, on_event: &F, event: AppEvent) {
+fn emit(tx: &Sender<AppEvent>, on_event: &Arc<dyn Fn() + Send + Sync>, event: AppEvent) {
     let _ = tx.send(event);
     on_event();
 }
 
 /// Blocking execution entry point (invoked inside the background worker thread).
-pub fn execute_pipeline_blocking<F>(
+pub fn execute_pipeline_blocking(
     job: PipelineJob,
     cancel: &PipelineCancelHandle,
     tx: &Sender<AppEvent>,
-    on_event: &F,
-) where
-    F: Fn() + Send + Sync,
-{
+    on_event: &Arc<dyn Fn() + Send + Sync>,
+) {
     if cancel.is_cancelled() {
         emit(tx, on_event, AppEvent::PipelineCancelled);
         return;
@@ -483,45 +497,124 @@ pub fn execute_pipeline_blocking<F>(
 
             let stage1_prompt = asset_kind.format_stage1_prompt(&prompt_for_gen);
             let image_py = job.config.effective_image_python();
-            let mut cmd = Command::new(&image_py);
-            cmd.arg(&job.scripts.image_creator)
-                .arg("--prompt")
-                .arg(&stage1_prompt)
-                .arg("--output")
-                .arg(&concept_rgba_path)
-                .arg("--raw-output")
-                .arg(&concept_raw_path)
-                .arg("--model-id")
-                .arg(job.config.flux_model_id.trim())
-                .arg("--steps")
-                .arg(job.config.inference_steps.to_string())
-                .arg("--guidance-scale")
-                .arg(format!("{:.2}", job.config.guidance_scale))
-                .arg("--seed")
-                .arg(job.config.seed.to_string());
-
-            if asset_kind != AssetKind::HumanoidCharacter {
-                cmd.arg("--no-pose-wrapper");
-            }
             let seamless = asset_kind.seamless_mode();
-            if seamless != "none" {
-                cmd.arg("--seamless").arg(seamless);
-            }
-            if matches!(
+            let full_bleed = matches!(
                 asset_kind,
                 AssetKind::SeamlessTileset | AssetKind::ParallaxBackground
-            ) {
-                cmd.arg("--skip-isolation");
-            }
+            );
+            let native_rust_iso = !full_bleed
+                && job.config.isolation_backend == IsolationBackend::NativeRustStudioFlood;
+            let skip_py_isolation = full_bleed || native_rust_iso;
 
             let t0 = Instant::now();
-            match run_streaming_command(cmd, "Stage 1 (FLUX.2 + BiRefNet)", cancel, tx, on_event) {
-                Ok(()) => {}
-                Err(StageError::Cancelled) => {
-                    emit(tx, on_event, AppEvent::PipelineCancelled);
-                    return;
+            let daemon_script = job.scripts.worker_daemon_script();
+            let use_warm = job.config.keep_models_warm
+                && job.warm_daemon.is_some()
+                && daemon_script.is_file();
+
+            if use_warm {
+                let daemon = job.warm_daemon.as_ref().unwrap();
+                let req = WarmImageGenRequest {
+                    op: "image_gen",
+                    prompt: &stage1_prompt,
+                    output: &concept_rgba_path,
+                    raw_output: Some(&concept_raw_path),
+                    model_id: job.config.flux_model_id.trim(),
+                    steps: job.config.inference_steps,
+                    guidance_scale: job.config.guidance_scale,
+                    seed: job.config.seed,
+                    no_pose_wrapper: asset_kind != AssetKind::HumanoidCharacter,
+                    seamless,
+                    skip_isolation: skip_py_isolation,
+                };
+                match daemon.run_image_gen(
+                    &image_py,
+                    &daemon_script,
+                    job.config.warm_idle_unload_secs,
+                    &req,
+                    cancel,
+                    (tx.clone(), Arc::clone(on_event)),
+                ) {
+                    Ok(rep) => {
+                        emit(
+                            tx,
+                            on_event,
+                            AppEvent::Log(
+                                LogLevel::Info,
+                                format!(
+                                    "Warm worker (PID {}, warm_hit={}) completed Stage 1.",
+                                    rep.pid, rep.warm_hit
+                                ),
+                            ),
+                        );
+                    }
+                    Err(DaemonError::Cancelled) => {
+                        emit(tx, on_event, AppEvent::PipelineCancelled);
+                        return;
+                    }
+                    Err(err) => {
+                        emit(
+                            tx,
+                            on_event,
+                            AppEvent::PipelineFailed {
+                                stage: "image".to_string(),
+                                error: err.to_string(),
+                            },
+                        );
+                        return;
+                    }
                 }
-                Err(StageError::Failed(err)) => {
+            } else {
+                let mut cmd = Command::new(&image_py);
+                cmd.arg(&job.scripts.image_creator)
+                    .arg("--prompt")
+                    .arg(&stage1_prompt)
+                    .arg("--output")
+                    .arg(&concept_rgba_path)
+                    .arg("--raw-output")
+                    .arg(&concept_raw_path)
+                    .arg("--model-id")
+                    .arg(job.config.flux_model_id.trim())
+                    .arg("--steps")
+                    .arg(job.config.inference_steps.to_string())
+                    .arg("--guidance-scale")
+                    .arg(format!("{:.2}", job.config.guidance_scale))
+                    .arg("--seed")
+                    .arg(job.config.seed.to_string());
+
+                if asset_kind != AssetKind::HumanoidCharacter {
+                    cmd.arg("--no-pose-wrapper");
+                }
+                if seamless != "none" {
+                    cmd.arg("--seamless").arg(seamless);
+                }
+                if skip_py_isolation {
+                    cmd.arg("--skip-isolation");
+                }
+
+                match run_streaming_command(cmd, "Stage 1 (FLUX.2 + BiRefNet)", cancel, tx, on_event)
+                {
+                    Ok(()) => {}
+                    Err(StageError::Cancelled) => {
+                        emit(tx, on_event, AppEvent::PipelineCancelled);
+                        return;
+                    }
+                    Err(StageError::Failed(err)) => {
+                        emit(
+                            tx,
+                            on_event,
+                            AppEvent::PipelineFailed {
+                                stage: "image".to_string(),
+                                error: err,
+                            },
+                        );
+                        return;
+                    }
+                }
+            }
+
+            if native_rust_iso && concept_rgba_path.is_file() {
+                if let Err(err) = isolate_file_native_rust(&concept_rgba_path, &concept_rgba_path) {
                     emit(
                         tx,
                         on_event,
@@ -532,6 +625,14 @@ pub fn execute_pipeline_blocking<F>(
                     );
                     return;
                 }
+                emit(
+                    tx,
+                    on_event,
+                    AppEvent::Log(
+                        LogLevel::Stage,
+                        "Pure-Rust Oklab studio backdrop flood isolation completed.".to_string(),
+                    ),
+                );
             }
 
             if !concept_rgba_path.is_file() {
@@ -635,30 +736,82 @@ pub fn execute_pipeline_blocking<F>(
         );
 
         let hunyuan_py = job.config.effective_hunyuan_python();
-        let mut cmd = Command::new(&hunyuan_py);
-        cmd.arg(&job.scripts.image_to_3d)
-            .arg("--input")
-            .arg(&concept_rgba_path)
-            .arg("--output")
-            .arg(&model_glb_path);
+        let daemon_script = job.scripts.worker_daemon_script();
+        let use_warm_3d = job.config.keep_models_warm
+            && job.warm_daemon.is_some()
+            && job.config.hunyuan_python_override.trim().is_empty()
+            && daemon_script.is_file();
 
         let t0 = Instant::now();
-        match run_streaming_command(cmd, "Stage 2 (Hunyuan3D-2)", cancel, tx, on_event) {
-            Ok(()) => {}
-            Err(StageError::Cancelled) => {
-                emit(tx, on_event, AppEvent::PipelineCancelled);
-                return;
+        if use_warm_3d {
+            let daemon = job.warm_daemon.as_ref().unwrap();
+            let req = WarmImageTo3DRequest {
+                op: "image_to_3d",
+                input: &concept_rgba_path,
+                output: &model_glb_path,
+            };
+            match daemon.run_image_to_3d(
+                &hunyuan_py,
+                &daemon_script,
+                job.config.warm_idle_unload_secs,
+                &req,
+                cancel,
+                (tx.clone(), Arc::clone(on_event)),
+            ) {
+                Ok(rep) => {
+                    emit(
+                        tx,
+                        on_event,
+                        AppEvent::Log(
+                            LogLevel::Info,
+                            format!(
+                                "Warm worker (PID {}, warm_hit={}) completed Stage 2.",
+                                rep.pid, rep.warm_hit
+                            ),
+                        ),
+                    );
+                }
+                Err(DaemonError::Cancelled) => {
+                    emit(tx, on_event, AppEvent::PipelineCancelled);
+                    return;
+                }
+                Err(err) => {
+                    emit(
+                        tx,
+                        on_event,
+                        AppEvent::PipelineFailed {
+                            stage: "3d".to_string(),
+                            error: err.to_string(),
+                        },
+                    );
+                    return;
+                }
             }
-            Err(StageError::Failed(err)) => {
-                emit(
-                    tx,
-                    on_event,
-                    AppEvent::PipelineFailed {
-                        stage: "3d".to_string(),
-                        error: err,
-                    },
-                );
-                return;
+        } else {
+            let mut cmd = Command::new(&hunyuan_py);
+            cmd.arg(&job.scripts.image_to_3d)
+                .arg("--input")
+                .arg(&concept_rgba_path)
+                .arg("--output")
+                .arg(&model_glb_path);
+
+            match run_streaming_command(cmd, "Stage 2 (Hunyuan3D-2)", cancel, tx, on_event) {
+                Ok(()) => {}
+                Err(StageError::Cancelled) => {
+                    emit(tx, on_event, AppEvent::PipelineCancelled);
+                    return;
+                }
+                Err(StageError::Failed(err)) => {
+                    emit(
+                        tx,
+                        on_event,
+                        AppEvent::PipelineFailed {
+                            stage: "3d".to_string(),
+                            error: err,
+                        },
+                    );
+                    return;
+                }
             }
         }
 
@@ -1233,16 +1386,13 @@ fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
 
 /// Spawns `cmd` inheriting all parent ROCm/HSA env vars + `PYTHONUNBUFFERED=1`, streaming
 /// `stdout` and `stderr` lines to `tx`, and immediately killing `child` if `cancel` is triggered.
-fn run_streaming_command<F>(
+fn run_streaming_command(
     mut cmd: Command,
     stage_label: &str,
     cancel: &PipelineCancelHandle,
     tx: &Sender<AppEvent>,
-    on_event: &F,
-) -> Result<(), StageError>
-where
-    F: Fn() + Send + Sync,
-{
+    on_event: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), StageError> {
     if cancel.is_cancelled() {
         return Err(StageError::Cancelled);
     }

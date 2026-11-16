@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::assets::AssetKind;
+use crate::isolate::IsolationBackend;
 use crate::postprocess::PixelArtConfig;
 
 /// Default filename for persisted workspace settings.
@@ -154,6 +155,12 @@ pub struct AppConfig {
     pub pixel_art: PixelArtConfig,
     /// Per-frame square pixel resolution (`width = height`) in Blender.
     pub frame_size: u32,
+    /// Keep `FLUX.2`, `BiRefNet`, and `Hunyuan3D-2` resident in VRAM via `scripts/worker_daemon.py`.
+    pub keep_models_warm: bool,
+    /// Seconds of inactivity before the warm daemon auto-unloads cached VRAM weights (`0` = never).
+    pub warm_idle_unload_secs: u64,
+    /// Stage 1 foreground isolation backend (`PythonBiRefNet` vs. `NativeRustStudioFlood`).
+    pub isolation_backend: IsolationBackend,
     /// Last opened project directory path (auto-reopened on launch when non-empty and valid).
     pub last_opened_project: String,
     /// Most-recently-used project directory paths on this machine.
@@ -183,6 +190,9 @@ impl Default for AppConfig {
             emit_normal_map: false,
             pixel_art: PixelArtConfig::default(),
             frame_size: 256,
+            keep_models_warm: false,
+            warm_idle_unload_secs: 300,
+            isolation_backend: IsolationBackend::PythonBiRefNet,
             last_opened_project: String::new(),
             recent_projects: Vec::new(),
         }

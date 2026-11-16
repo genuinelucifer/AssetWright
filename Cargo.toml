@@ -1,6 +1,6 @@
 [package]
 name = "assetwright"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 description = "AssetWright — Local-first AI 2D/3D game asset and spritesheet studio built with egui and wgpu"
