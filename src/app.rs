@@ -13,13 +13,18 @@ use crate::config::{AppConfig, DEFAULT_CONFIG_FILE, ViewSide, expand_tilde};
 use crate::diagnostics::{DiagnosticReport, run_environment_diagnostics};
 use crate::llm::{LlmClient, LlmClientConfig};
 use crate::pipeline::{
-    MANIFEST_FILENAME, PipelineCancelHandle, PipelineExecutionMode, PipelineJob, PipelineScripts,
-    RecentRunEntry, RunManifest, discover_recent_runs, open_directory_in_file_manager,
-    spawn_pipeline_worker,
+    CONCEPT_RAW_FILENAME, MANIFEST_FILENAME, PipelineCancelHandle, PipelineExecutionMode,
+    PipelineJob, PipelineScripts, RecentRunEntry, RunManifest, discover_recent_runs,
+    open_directory_in_file_manager, spawn_pipeline_worker,
 };
+use crate::project::{ProjectError, ProjectWorkspace};
 use crate::state::{
     AppEvent, LlmConnectionState, LoadedImageAsset, LogBuffer, LogLevel, PipelineProgress,
     PipelineStage, SpritesheetMeta, StepState, decode_color_image,
+};
+use crate::ui::project_panel::{
+    ProjectDialogState, ProjectUiAction, pick_project_folder_or_file, show_new_project_modal,
+    show_project_sidebar_card,
 };
 use crate::ui::settings::{render_binary_badge, show_settings_window};
 use crate::ui::viewports::{
@@ -54,6 +59,11 @@ pub struct AssetWrightApp {
     cancel_handle: PipelineCancelHandle,
     last_run_dir: Option<PathBuf>,
     recent_runs: Vec<RecentRunEntry>,
+
+    project: Option<ProjectWorkspace>,
+    project_dialog: ProjectDialogState,
+    active_pipeline_asset_id: Option<String>,
+    pending_project_texture_sync: bool,
 
     diagnostics_running: bool,
     diagnostics_report: Option<DiagnosticReport>,
@@ -93,8 +103,9 @@ impl AssetWrightApp {
         );
 
         let recent_runs = discover_recent_runs(expand_tilde(&config.output_dir));
+        let auto_reopen_path = config.last_opened_project.trim().to_string();
 
-        Self {
+        let mut app = Self {
             config_path,
             config,
             settings_open: false,
@@ -115,11 +126,31 @@ impl AssetWrightApp {
             cancel_handle: PipelineCancelHandle::new(),
             last_run_dir: None,
             recent_runs,
+            project: None,
+            project_dialog: ProjectDialogState::default(),
+            active_pipeline_asset_id: None,
+            pending_project_texture_sync: false,
             diagnostics_running: false,
             diagnostics_report: None,
             event_tx,
             event_rx,
+        };
+
+        if !auto_reopen_path.is_empty() {
+            let candidate = expand_tilde(&auto_reopen_path);
+            if let Err(err) = app.open_project(&candidate) {
+                app.logs.push(
+                    LogLevel::Warn,
+                    format!(
+                        "Could not reopen previous project '{}': {err}",
+                        candidate.display()
+                    ),
+                );
+                app.config.clear_active_project();
+            }
         }
+
+        app
     }
 
     pub fn recent_runs(&self) -> &[RecentRunEntry] {
@@ -172,6 +203,7 @@ impl AssetWrightApp {
 
     pub fn set_raw_prompt(&mut self, prompt: impl Into<String>) {
         self.raw_prompt = prompt.into();
+        self.sync_ui_to_active_project_asset_and_save();
     }
 
     pub fn refined_prompt(&self) -> &str {
@@ -180,6 +212,299 @@ impl AssetWrightApp {
 
     pub fn set_refined_prompt(&mut self, prompt: impl Into<String>) {
         self.refined_prompt = prompt.into();
+        self.sync_ui_to_active_project_asset_and_save();
+    }
+
+    pub fn project(&self) -> Option<&ProjectWorkspace> {
+        self.project.as_ref()
+    }
+
+    pub fn project_mut(&mut self) -> Option<&mut ProjectWorkspace> {
+        self.project.as_mut()
+    }
+
+    /// Creates a new "1 Folder + 1 Config File (`assetwright.json`)" project under `parent_dir`,
+    /// activates its starter asset, and records the project in `config.json`.
+    pub fn create_project(
+        &mut self,
+        parent_dir: impl AsRef<Path>,
+        project_name: &str,
+    ) -> Result<PathBuf, ProjectError> {
+        self.sync_ui_to_active_project_asset_and_save();
+        let ws = ProjectWorkspace::create_in_parent(parent_dir, project_name, &self.config)?;
+        let root = ws.root_dir().to_path_buf();
+        self.activate_project_workspace(ws);
+        self.logs.push(
+            LogLevel::Stage,
+            format!("Created project '{}' at {}", project_name.trim(), root.display()),
+        );
+        Ok(root)
+    }
+
+    /// Opens an existing project folder (or its `assetwright.json` file), restoring session state,
+    /// prompts, parameters, and 2D/3D/Spritesheet viewports.
+    pub fn open_project(&mut self, path: impl AsRef<Path>) -> Result<PathBuf, ProjectError> {
+        self.sync_ui_to_active_project_asset_and_save();
+        let ws = ProjectWorkspace::open(path)?;
+        let root = ws.root_dir().to_path_buf();
+        let name = ws.config().project_name.clone();
+        self.activate_project_workspace(ws);
+        self.logs.push(
+            LogLevel::Stage,
+            format!("Opened project '{name}' ({})", root.display()),
+        );
+        Ok(root)
+    }
+
+    /// Closes the active project and returns to standalone Scratch Mode.
+    pub fn close_project(&mut self) {
+        self.sync_ui_to_active_project_asset_and_save();
+        self.project = None;
+        self.active_pipeline_asset_id = None;
+        self.pending_project_texture_sync = false;
+        self.config.clear_active_project();
+        self.persist_config();
+        self.logs
+            .push(LogLevel::Info, "Closed project (switched to Scratch Mode).");
+    }
+
+    /// Switches the active asset inside the currently open project.
+    pub fn select_project_asset(&mut self, asset_id: &str) -> bool {
+        self.sync_ui_to_active_project_asset_and_save();
+        let switched = if let Some(ref mut ws) = self.project {
+            let ok = ws.select_asset(asset_id);
+            if ok {
+                let _ = ws.save_atomic();
+            }
+            ok
+        } else {
+            false
+        };
+        if switched {
+            self.restore_state_from_active_project_asset();
+        }
+        switched
+    }
+
+    /// Adds a new empty asset inside the open project and switches to it.
+    pub fn add_project_asset(&mut self, name: &str) -> Result<String, ProjectError> {
+        self.sync_ui_to_active_project_asset_and_save();
+        let seed = self.config.seed;
+        let ws = self.project.as_mut().ok_or_else(|| {
+            ProjectError::Invalid("Open or create a project before adding an asset.".to_string())
+        })?;
+        let created = ws.add_new_asset(name, seed)?;
+        let id = created.id.clone();
+        self.restore_state_from_active_project_asset();
+        self.logs.push(
+            LogLevel::Info,
+            format!("Added project asset '{}' ({id}).", created.name),
+        );
+        Ok(id)
+    }
+
+    /// Duplicates the currently selected project asset (copying any generated 2D/3D/Sheet files).
+    pub fn duplicate_active_project_asset(&mut self) -> Result<String, ProjectError> {
+        self.sync_ui_to_active_project_asset_and_save();
+        let ws = self.project.as_mut().ok_or_else(|| {
+            ProjectError::Invalid("No project is currently open.".to_string())
+        })?;
+        let active_id = ws
+            .active_asset_id()
+            .map(ToString::to_string)
+            .ok_or_else(|| ProjectError::Invalid("No active asset selected.".to_string()))?;
+        let copy = ws.duplicate_asset(&active_id)?;
+        let id = copy.id.clone();
+        self.restore_state_from_active_project_asset();
+        self.logs.push(
+            LogLevel::Info,
+            format!("Duplicated asset as '{}' ({id}).", copy.name),
+        );
+        Ok(id)
+    }
+
+    /// Deletes `asset_id` from the open project (removing its `assets/<id>/` folder if `remove_files` is true).
+    pub fn delete_project_asset(
+        &mut self,
+        asset_id: &str,
+        remove_files: bool,
+    ) -> Result<(), ProjectError> {
+        let ws = self.project.as_mut().ok_or_else(|| {
+            ProjectError::Invalid("No project is currently open.".to_string())
+        })?;
+        ws.delete_asset(asset_id, remove_files)?;
+        self.restore_state_from_active_project_asset();
+        Ok(())
+    }
+
+    /// Imports an existing `v0.1` run directory into the open project's `assets/` folder.
+    pub fn import_v01_run_into_project(
+        &mut self,
+        run_dir: impl AsRef<Path>,
+    ) -> Result<String, ProjectError> {
+        self.sync_ui_to_active_project_asset_and_save();
+        let ws = self.project.as_mut().ok_or_else(|| {
+            ProjectError::Invalid("No project is currently open.".to_string())
+        })?;
+        let imported = ws.import_v01_run_folder(run_dir)?;
+        let id = imported.id.clone();
+        self.restore_state_from_active_project_asset();
+        self.logs.push(
+            LogLevel::Stage,
+            format!("Imported run into project as '{}' ({id}).", imported.name),
+        );
+        Ok(id)
+    }
+
+    fn activate_project_workspace(&mut self, ws: ProjectWorkspace) {
+        let root = ws.root_dir().to_path_buf();
+        ws.config()
+            .session
+            .apply_to_viewports(&mut self.viewport_settings);
+        self.project = Some(ws);
+        self.config.record_recent_project(&root);
+        self.persist_config();
+        self.restore_state_from_active_project_asset();
+    }
+
+    fn sync_ui_to_active_project_asset_and_save(&mut self) {
+        let Some(ref mut ws) = self.project else {
+            return;
+        };
+        ws.config_mut()
+            .session
+            .capture_from_viewports(&self.viewport_settings);
+        if let Some(entry) = ws.active_asset_mut() {
+            entry.raw_prompt = self.raw_prompt.clone();
+            entry.refined_prompt = self.refined_prompt.clone();
+            entry.flux_model_id = self.config.flux_model_id.clone();
+            entry.seed = self.config.seed;
+            entry.inference_steps = self.config.inference_steps;
+            entry.guidance_scale = self.config.guidance_scale;
+            entry.view_side = self.config.view_side;
+            entry.frame_size = self.config.frame_size;
+        }
+        let _ = ws.save_atomic();
+    }
+
+    fn restore_state_from_active_project_asset(&mut self) {
+        self.concept_asset = None;
+        self.spritesheet_asset = None;
+        self.current_glb_path = None;
+        self.model_viewer.clear();
+        self.spritesheet_meta = SpritesheetMeta::default();
+        self.progress.reset();
+        self.stage = PipelineStage::Idle;
+        self.viewport_settings.concept_transform.reset();
+        self.viewport_settings.spritesheet_transform.reset();
+
+        let Some(ref ws) = self.project else {
+            return;
+        };
+        let Some(entry) = ws.active_asset().cloned() else {
+            self.raw_prompt.clear();
+            self.refined_prompt.clear();
+            self.last_run_dir = None;
+            return;
+        };
+
+        self.raw_prompt = entry.raw_prompt.clone();
+        self.refined_prompt = entry.refined_prompt.clone();
+        self.config.flux_model_id = entry.flux_model_id.clone();
+        self.config.seed = entry.seed;
+        self.config.inference_steps = entry.inference_steps;
+        self.config.guidance_scale = entry.guidance_scale;
+        self.config.view_side = entry.view_side;
+        self.config.frame_size = entry.frame_size;
+
+        self.progress.image_2d = entry
+            .stage1_secs
+            .map(|elapsed_secs| StepState::Done { elapsed_secs })
+            .unwrap_or_else(|| {
+                if entry.concept_rgba_png.is_some() {
+                    StepState::Done { elapsed_secs: 0.0 }
+                } else {
+                    StepState::Pending
+                }
+            });
+        self.progress.model_3d = entry
+            .stage2_secs
+            .map(|elapsed_secs| StepState::Done { elapsed_secs })
+            .unwrap_or_else(|| {
+                if entry.model_glb.is_some() {
+                    StepState::Done { elapsed_secs: 0.0 }
+                } else {
+                    StepState::Pending
+                }
+            });
+        self.progress.spritesheet = entry
+            .stage3_secs
+            .map(|elapsed_secs| StepState::Done { elapsed_secs })
+            .unwrap_or_else(|| {
+                if entry.spritesheet_png.is_some() {
+                    StepState::Done { elapsed_secs: 0.0 }
+                } else {
+                    StepState::Pending
+                }
+            });
+
+        if entry.completed || entry.spritesheet_png.is_some() {
+            self.stage = PipelineStage::Completed;
+        }
+        if let Some(ref meta) = entry.spritesheet_meta {
+            self.spritesheet_meta = meta.clone();
+        }
+        if let Some(ref rel_glb) = entry.model_glb {
+            let abs_glb = ws.resolve_rel_path(rel_glb);
+            if abs_glb.is_file() {
+                self.current_glb_path = Some(abs_glb.clone());
+                self.model_viewer.load_file(abs_glb);
+            }
+        }
+
+        self.last_run_dir = Some(ws.asset_abs_dir(&entry));
+        self.pending_project_texture_sync = true;
+    }
+
+    fn sync_pending_project_textures(&mut self, ctx: &egui::Context) {
+        if !self.pending_project_texture_sync {
+            return;
+        }
+        self.pending_project_texture_sync = false;
+
+        let (concept_opt, sheet_opt, meta_opt) = match self.project.as_ref() {
+            Some(ws) => match ws.active_asset() {
+                Some(entry) => (
+                    entry
+                        .concept_rgba_png
+                        .as_deref()
+                        .map(|r| ws.resolve_rel_path(r))
+                        .filter(|p| p.is_file()),
+                    entry
+                        .spritesheet_png
+                        .as_deref()
+                        .map(|r| ws.resolve_rel_path(r))
+                        .filter(|p| p.is_file()),
+                    entry.spritesheet_meta.clone(),
+                ),
+                None => return,
+            },
+            None => return,
+        };
+
+        if let Some(concept_path) = concept_opt {
+            self.load_concept_from_file(ctx, concept_path);
+        }
+        if let Some(sheet_path) = sheet_opt {
+            self.load_spritesheet_from_file(ctx, sheet_path, meta_opt);
+        }
+    }
+
+    fn active_project_concept_path(&self) -> Option<PathBuf> {
+        let ws = self.project.as_ref()?;
+        let rel = ws.active_asset()?.concept_rgba_png.as_deref()?;
+        let p = ws.resolve_rel_path(rel);
+        p.is_file().then_some(p)
     }
 
     pub fn has_concept_asset(&self) -> bool {
@@ -201,7 +526,12 @@ impl AssetWrightApp {
     /// Renders a full UI frame (draining background events, updating windows, sidebar, and viewports).
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.sync_pending_project_textures(&ctx);
         self.drain_events(&ctx);
+
+        let mut proj_action = ProjectUiAction::default();
+        show_new_project_modal(&ctx, &mut self.project_dialog, &mut proj_action);
+        self.apply_project_ui_action(&ctx, proj_action);
 
         let settings_action = show_settings_window(
             &ctx,
@@ -216,6 +546,7 @@ impl AssetWrightApp {
         }
         if settings_action.config_changed {
             self.persist_config();
+            self.sync_ui_to_active_project_asset_and_save();
             self.refresh_recent_runs();
         }
         if settings_action.test_llm_clicked {
@@ -228,6 +559,56 @@ impl AssetWrightApp {
         self.render_top_bar(ui);
         self.render_left_sidebar(ui);
         self.render_central_viewports(ui);
+    }
+
+    fn apply_project_ui_action(&mut self, ctx: &egui::Context, action: ProjectUiAction) {
+        if let Some((parent, name)) = action.create_project {
+            match self.create_project(parent, &name) {
+                Ok(_) => self.sync_pending_project_textures(ctx),
+                Err(err) => self.logs.push(LogLevel::Error, err.to_string()),
+            }
+        }
+        if let Some(path) = action.open_project_path {
+            match self.open_project(path) {
+                Ok(_) => self.sync_pending_project_textures(ctx),
+                Err(err) => self.logs.push(LogLevel::Error, err.to_string()),
+            }
+        }
+        if action.close_project {
+            self.close_project();
+        }
+        if let Some(asset_id) = action.select_asset_id
+            && self.select_project_asset(&asset_id)
+        {
+            self.sync_pending_project_textures(ctx);
+        }
+        if let Some(new_name) = action.add_new_asset {
+            match self.add_project_asset(&new_name) {
+                Ok(_) => self.sync_pending_project_textures(ctx),
+                Err(err) => self.logs.push(LogLevel::Error, err.to_string()),
+            }
+        }
+        if action.duplicate_active_asset {
+            match self.duplicate_active_project_asset() {
+                Ok(_) => self.sync_pending_project_textures(ctx),
+                Err(err) => self.logs.push(LogLevel::Error, err.to_string()),
+            }
+        }
+        if let Some(del_id) = action.delete_asset_id {
+            match self.delete_project_asset(&del_id, true) {
+                Ok(()) => self.sync_pending_project_textures(ctx),
+                Err(err) => self.logs.push(LogLevel::Error, err.to_string()),
+            }
+        }
+        if let Some(run_dir) = action.import_v01_run_dir {
+            match self.import_v01_run_into_project(run_dir) {
+                Ok(_) => self.sync_pending_project_textures(ctx),
+                Err(err) => self.logs.push(LogLevel::Error, err.to_string()),
+            }
+        }
+        if action.project_metadata_changed {
+            self.sync_ui_to_active_project_asset_and_save();
+        }
     }
 
     /// Spawns pre-flight environment diagnostics on a background thread.
@@ -321,7 +702,12 @@ impl AssetWrightApp {
         if self.stage.is_busy() {
             return;
         }
-        let Some(concept_png) = self.concept_asset.as_ref().map(|a| a.path.clone()) else {
+        let Some(concept_png) = self
+            .concept_asset
+            .as_ref()
+            .map(|a| a.path.clone())
+            .or_else(|| self.active_project_concept_path())
+        else {
             self.logs.push(
                 LogLevel::Warn,
                 "Load or generate a 2D concept image first before re-running 3D reconstruction.",
@@ -418,12 +804,25 @@ impl AssetWrightApp {
         let fresh_cancel = PipelineCancelHandle::new();
         self.cancel_handle = fresh_cancel.clone();
 
+        self.sync_ui_to_active_project_asset_and_save();
+        let (target_asset_dir, active_id) = match self.project.as_ref() {
+            Some(ws) => match ws.active_asset() {
+                Some(entry) => (Some(ws.asset_abs_dir(entry)), Some(entry.id.clone())),
+                None => (None, None),
+            },
+            None => (None, None),
+        };
+        self.active_pipeline_asset_id = active_id;
+
+        let write_legacy_manifest = target_asset_dir.is_none();
         let job = PipelineJob {
             raw_prompt: self.raw_prompt.clone(),
             refined_prompt: self.refined_prompt.clone(),
             config: self.config.clone(),
             scripts: self.scripts.clone(),
             mode,
+            target_asset_dir,
+            write_legacy_manifest,
         };
         let tx = self.event_tx.clone();
         let _ = spawn_pipeline_worker(job, fresh_cancel, tx, move || {
@@ -654,6 +1053,7 @@ impl AssetWrightApp {
                     Ok(refined) => {
                         self.refined_prompt = refined;
                         self.stage = PipelineStage::Idle;
+                        self.sync_ui_to_active_project_asset_and_save();
                         self.logs
                             .push(LogLevel::Stage, "Prompt refined successfully.");
                     }
@@ -680,10 +1080,12 @@ impl AssetWrightApp {
                 }
                 AppEvent::ImageGenerated { path, elapsed_secs } => {
                     self.progress.image_2d = StepState::Done { elapsed_secs };
+                    self.record_project_stage1_output(&path, elapsed_secs);
                     self.load_concept_from_file(ctx, path);
                 }
                 AppEvent::Model3DGenerated { path, elapsed_secs } => {
                     self.progress.model_3d = StepState::Done { elapsed_secs };
+                    self.record_project_stage2_output(&path, elapsed_secs);
                     self.logs.push(
                         LogLevel::Stage,
                         format!("Loading generated 3D mesh: {}", path.display()),
@@ -697,6 +1099,7 @@ impl AssetWrightApp {
                     elapsed_secs,
                 } => {
                     self.progress.spritesheet = StepState::Done { elapsed_secs };
+                    self.record_project_stage3_output(&path, meta.clone(), elapsed_secs);
                     self.load_spritesheet_from_file(ctx, path, meta);
                 }
                 AppEvent::PipelineCompleted { run_dir } => {
@@ -706,6 +1109,7 @@ impl AssetWrightApp {
                         format!("All character assets saved to {}", run_dir.display()),
                     );
                     self.last_run_dir = Some(run_dir);
+                    self.active_pipeline_asset_id = None;
                     self.refresh_recent_runs();
                 }
                 AppEvent::PipelineFailed { stage, error } => {
@@ -752,12 +1156,93 @@ impl AssetWrightApp {
         }
     }
 
+    fn record_project_stage1_output(&mut self, concept_rgba_path: &Path, elapsed_secs: f32) {
+        let Some(ref mut ws) = self.project else {
+            return;
+        };
+        let target_id = self
+            .active_pipeline_asset_id
+            .clone()
+            .or_else(|| ws.active_asset_id().map(ToString::to_string));
+        let Some(asset_id) = target_id else {
+            return;
+        };
+        let rel_rgba = ws.to_portable_rel_path(concept_rgba_path);
+        let rel_raw = concept_rgba_path
+            .parent()
+            .map(|p| p.join(CONCEPT_RAW_FILENAME))
+            .filter(|p| p.is_file())
+            .and_then(|p| ws.to_portable_rel_path(&p));
+        if let Some(entry) = ws.asset_by_id_mut(&asset_id) {
+            entry.concept_rgba_png = rel_rgba;
+            if rel_raw.is_some() {
+                entry.concept_raw_png = rel_raw;
+            }
+            entry.stage1_secs = Some(elapsed_secs);
+            entry.updated_at = chrono::Local::now().to_rfc3339();
+        }
+        let _ = ws.save_atomic();
+    }
+
+    fn record_project_stage2_output(&mut self, model_glb_path: &Path, elapsed_secs: f32) {
+        let Some(ref mut ws) = self.project else {
+            return;
+        };
+        let target_id = self
+            .active_pipeline_asset_id
+            .clone()
+            .or_else(|| ws.active_asset_id().map(ToString::to_string));
+        let Some(asset_id) = target_id else {
+            return;
+        };
+        let rel_glb = ws.to_portable_rel_path(model_glb_path);
+        if let Some(entry) = ws.asset_by_id_mut(&asset_id) {
+            entry.model_glb = rel_glb;
+            entry.stage2_secs = Some(elapsed_secs);
+            entry.updated_at = chrono::Local::now().to_rfc3339();
+        }
+        let _ = ws.save_atomic();
+    }
+
+    fn record_project_stage3_output(
+        &mut self,
+        spritesheet_path: &Path,
+        meta: Option<SpritesheetMeta>,
+        elapsed_secs: f32,
+    ) {
+        let Some(ref mut ws) = self.project else {
+            return;
+        };
+        let target_id = self
+            .active_pipeline_asset_id
+            .clone()
+            .or_else(|| ws.active_asset_id().map(ToString::to_string));
+        let Some(asset_id) = target_id else {
+            return;
+        };
+        let rel_sheet = ws.to_portable_rel_path(spritesheet_path);
+        if let Some(entry) = ws.asset_by_id_mut(&asset_id) {
+            entry.spritesheet_png = rel_sheet;
+            if meta.is_some() {
+                entry.spritesheet_meta = meta;
+            }
+            entry.stage3_secs = Some(elapsed_secs);
+            entry.completed = true;
+            entry.updated_at = chrono::Local::now().to_rfc3339();
+        }
+        let _ = ws.save_atomic();
+    }
+
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("top_header_bar").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("🎮 AssetWright");
-                ui.weak("v0.1 • Main Character Spritesheet");
+                if let Some(ref ws) = self.project {
+                    ui.strong(format!("• 📁 {}", ws.config().project_name));
+                } else {
+                    ui.weak("v0.2 • Scratch Mode");
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("⚙ Settings").clicked() {
@@ -775,42 +1260,103 @@ impl AssetWrightApp {
                         self.persist_config();
                     }
 
+                    let is_busy = self.stage.is_busy();
                     if ui
-                        .button("📂 Load Folder")
-                        .on_hover_text("Load an existing asset folder (.png, .glb, _spritesheet.png) into all 3 viewports")
+                        .add_enabled(!is_busy, egui::Button::new("➕ New Project"))
+                        .on_hover_text("Create a new self-contained project folder (assetwright.json)")
                         .clicked()
-                        && let Some(folder) = rfd::FileDialog::new()
-                            .set_title("Load Asset Folder")
-                            .pick_folder()
                     {
-                        let ctx = ui.ctx().clone();
-                        self.load_run_folder(&ctx, &folder);
+                        self.project_dialog.new_project_modal_open = true;
                     }
 
-                    if !self.recent_runs.is_empty() {
-                        let current_label = self
-                            .last_run_dir
-                            .as_ref()
-                            .and_then(|d| d.file_name().and_then(|s| s.to_str()))
-                            .map(|name| format!("🕘 {name}"))
-                            .unwrap_or_else(|| format!("🕘 Recent ({})", self.recent_runs.len()));
+                    if ui
+                        .add_enabled(!is_busy, egui::Button::new("📂 Open Project"))
+                        .on_hover_text("Open an existing project folder containing assetwright.json")
+                        .clicked()
+                        && let Some(picked) = pick_project_folder_or_file()
+                    {
+                        let ctx = ui.ctx().clone();
+                        match self.open_project(picked) {
+                            Ok(_) => self.sync_pending_project_textures(&ctx),
+                            Err(err) => self.logs.push(LogLevel::Error, err.to_string()),
+                        }
+                    }
 
-                        let mut picked_run_dir: Option<PathBuf> = None;
-                        egui::ComboBox::from_id_salt("recent_runs_top_combo")
-                            .selected_text(current_label)
-                            .width(195.0)
+                    let recent_projs = self.config.existing_recent_projects();
+                    if !recent_projs.is_empty() {
+                        let mut chosen_proj: Option<PathBuf> = None;
+                        egui::ComboBox::from_id_salt("recent_projects_top_combo")
+                            .selected_text(format!("📁 Recent ({})", recent_projs.len()))
+                            .width(150.0)
                             .show_ui(ui, |ui| {
-                                for run in &self.recent_runs {
-                                    let is_sel = self.last_run_dir.as_deref()
-                                        == Some(run.run_dir.as_path());
-                                    if ui.selectable_label(is_sel, &run.label).clicked() {
-                                        picked_run_dir = Some(run.run_dir.clone());
+                                for pdir in &recent_projs {
+                                    let is_cur = self
+                                        .project
+                                        .as_ref()
+                                        .is_some_and(|ws| ws.root_dir() == pdir.as_path());
+                                    let label = pdir
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("project");
+                                    if ui
+                                        .selectable_label(is_cur, label)
+                                        .on_hover_text(pdir.display().to_string())
+                                        .clicked()
+                                        && !is_cur
+                                    {
+                                        chosen_proj = Some(pdir.clone());
                                     }
                                 }
                             });
-                        if let Some(dir) = picked_run_dir {
+                        if let Some(dir) = chosen_proj {
                             let ctx = ui.ctx().clone();
-                            self.load_run_folder(&ctx, &dir);
+                            match self.open_project(dir) {
+                                Ok(_) => self.sync_pending_project_textures(&ctx),
+                                Err(err) => self.logs.push(LogLevel::Error, err.to_string()),
+                            }
+                        }
+                    }
+
+                    if self.project.is_none() {
+                        if ui
+                            .button("📂 Load Folder")
+                            .on_hover_text("Load an existing asset folder (.png, .glb, _spritesheet.png) into all 3 viewports")
+                            .clicked()
+                            && let Some(folder) = rfd::FileDialog::new()
+                                .set_title("Load Asset Folder")
+                                .pick_folder()
+                        {
+                            let ctx = ui.ctx().clone();
+                            self.load_run_folder(&ctx, &folder);
+                        }
+
+                        if !self.recent_runs.is_empty() {
+                            let current_label = self
+                                .last_run_dir
+                                .as_ref()
+                                .and_then(|d| d.file_name().and_then(|s| s.to_str()))
+                                .map(|name| format!("🕘 {name}"))
+                                .unwrap_or_else(|| {
+                                    format!("🕘 Recent ({})", self.recent_runs.len())
+                                });
+
+                            let mut picked_run_dir: Option<PathBuf> = None;
+                            egui::ComboBox::from_id_salt("recent_runs_top_combo")
+                                .selected_text(current_label)
+                                .width(175.0)
+                                .show_ui(ui, |ui| {
+                                    for run in &self.recent_runs {
+                                        let is_sel = self.last_run_dir.as_deref()
+                                            == Some(run.run_dir.as_path());
+                                        if ui.selectable_label(is_sel, &run.label).clicked() {
+                                            picked_run_dir = Some(run.run_dir.clone());
+                                        }
+                                    }
+                                });
+                            if let Some(dir) = picked_run_dir {
+                                let ctx = ui.ctx().clone();
+                                self.load_run_folder(&ctx, &dir);
+                            }
                         }
                     }
 
@@ -894,6 +1440,22 @@ impl AssetWrightApp {
                         let is_busy = self.stage.is_busy();
 
                         // ---------------------------------------------------------
+                        // Project Workspace & Multi-Asset Switcher ("1 Folder + assetwright.json")
+                        // ---------------------------------------------------------
+                        let mut sidebar_proj_action = ProjectUiAction::default();
+                        show_project_sidebar_card(
+                            ui,
+                            self.project.as_mut(),
+                            &mut self.project_dialog,
+                            is_busy,
+                            &mut sidebar_proj_action,
+                        );
+                        let ctx_for_proj = ui.ctx().clone();
+                        self.apply_project_ui_action(&ctx_for_proj, sidebar_proj_action);
+
+                        ui.add_space(6.0);
+
+                        // ---------------------------------------------------------
                         // 0. Inline Python Venv Path (Prominent on Main UI)
                         // ---------------------------------------------------------
                         egui::Frame::group(ui.style())
@@ -953,15 +1515,20 @@ impl AssetWrightApp {
                         // 1. Raw Character Prompt + Refine Button
                         // ---------------------------------------------------------
                         ui.strong("1. Main Character Prompt");
-                        ui.add_enabled(
-                            !is_busy,
-                            egui::TextEdit::multiline(&mut self.raw_prompt)
-                                .desired_rows(4)
-                                .desired_width(f32::INFINITY)
-                                .hint_text(
-                                    "Enter your main character idea (e.g., cute stylized monkey warrior in golden mukut crown and saffron dhoti)...",
-                                ),
-                        );
+                        if ui
+                            .add_enabled(
+                                !is_busy,
+                                egui::TextEdit::multiline(&mut self.raw_prompt)
+                                    .desired_rows(4)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(
+                                        "Enter your main character idea (e.g., cute stylized monkey warrior in golden mukut crown and saffron dhoti)...",
+                                    ),
+                            )
+                            .changed()
+                        {
+                            self.sync_ui_to_active_project_asset_and_save();
+                        }
 
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
@@ -991,6 +1558,7 @@ impl AssetWrightApp {
                                 .clicked()
                             {
                                 self.refined_prompt = self.raw_prompt.trim().to_string();
+                                self.sync_ui_to_active_project_asset_and_save();
                             }
                         });
 
@@ -1003,15 +1571,20 @@ impl AssetWrightApp {
                             ui.strong("2. Refined Prompt (Editable)");
                             ui.weak("(Used for Generation)");
                         });
-                        ui.add_enabled(
-                            !is_busy,
-                            egui::TextEdit::multiline(&mut self.refined_prompt)
-                                .desired_rows(6)
-                                .desired_width(f32::INFINITY)
-                                .hint_text(
-                                    "Refined character description appears here. You can freely edit it before clicking Generate...",
-                                ),
-                        );
+                        if ui
+                            .add_enabled(
+                                !is_busy,
+                                egui::TextEdit::multiline(&mut self.refined_prompt)
+                                    .desired_rows(6)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(
+                                        "Refined character description appears here. You can freely edit it before clicking Generate...",
+                                    ),
+                            )
+                            .changed()
+                        {
+                            self.sync_ui_to_active_project_asset_and_save();
+                        }
 
                         ui.add_space(8.0);
 
@@ -1028,6 +1601,7 @@ impl AssetWrightApp {
                                 .changed()
                             {
                                 self.persist_config();
+                                self.sync_ui_to_active_project_asset_and_save();
                             }
 
                             ui.label("Steps:");
@@ -1040,6 +1614,7 @@ impl AssetWrightApp {
                                 .changed()
                             {
                                 self.persist_config();
+                                self.sync_ui_to_active_project_asset_and_save();
                             }
 
                             egui::ComboBox::from_id_salt("view_side_combo")
@@ -1056,6 +1631,7 @@ impl AssetWrightApp {
                                             .changed()
                                         {
                                             self.persist_config();
+                                            self.sync_ui_to_active_project_asset_and_save();
                                         }
                                     }
                                 });

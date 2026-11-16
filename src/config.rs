@@ -10,6 +10,9 @@ use thiserror::Error;
 /// Default filename for persisted workspace settings.
 pub const DEFAULT_CONFIG_FILE: &str = "config.json";
 
+/// Maximum number of MRU project folders remembered in `config.json`.
+pub const MAX_RECENT_PROJECTS: usize = 12;
+
 /// Errors that can occur when reading or saving [`AppConfig`].
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -102,6 +105,10 @@ pub struct AppConfig {
     pub view_side: ViewSide,
     /// Per-frame square pixel resolution (`width = height`) in Blender.
     pub frame_size: u32,
+    /// Last opened project directory path (auto-reopened on launch when non-empty and valid).
+    pub last_opened_project: String,
+    /// Most-recently-used project directory paths on this machine.
+    pub recent_projects: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -121,6 +128,8 @@ impl Default for AppConfig {
             guidance_scale: 4.0,
             view_side: ViewSide::Left,
             frame_size: 256,
+            last_opened_project: String::new(),
+            recent_projects: Vec::new(),
         }
     }
 }
@@ -244,6 +253,32 @@ impl AppConfig {
             }
         }
         resolve_binary_expanded(trimmed, &expanded)
+    }
+
+    /// Records `project_dir` as the active project and moves it to the top of `recent_projects`.
+    pub fn record_recent_project(&mut self, project_dir: &Path) {
+        let canonical = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+        let path_str = canonical.to_string_lossy().into_owned();
+        self.last_opened_project = path_str.clone();
+        self.recent_projects.retain(|existing| existing != &path_str);
+        self.recent_projects.insert(0, path_str);
+        if self.recent_projects.len() > MAX_RECENT_PROJECTS {
+            self.recent_projects.truncate(MAX_RECENT_PROJECTS);
+        }
+    }
+
+    /// Clears `last_opened_project` (e.g. when the user closes a project to return to Scratch Mode).
+    pub fn clear_active_project(&mut self) {
+        self.last_opened_project.clear();
+    }
+
+    /// Returns existing project directories from `recent_projects` that still contain `assetwright.json`.
+    pub fn existing_recent_projects(&self) -> Vec<PathBuf> {
+        self.recent_projects
+            .iter()
+            .map(|raw| expand_tilde(raw))
+            .filter(|dir| dir.join(crate::project::PROJECT_FILE_NAME).is_file())
+            .collect()
     }
 }
 

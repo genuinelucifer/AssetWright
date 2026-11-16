@@ -84,6 +84,12 @@ pub struct PipelineJob {
     pub config: AppConfig,
     pub scripts: PipelineScripts,
     pub mode: PipelineExecutionMode,
+    /// When running inside an open [`crate::project::ProjectWorkspace`], writes directly into
+    /// `<project_dir>/assets/<asset_id>/` rather than creating a timestamped scratch folder.
+    pub target_asset_dir: Option<PathBuf>,
+    /// Whether to write a standalone `manifest.json` inside the run directory (`true` in Scratch
+    /// Mode, `false` in Project Mode where `assetwright.json` is the single config file).
+    pub write_legacy_manifest: bool,
 }
 
 /// Persistent JSON manifest stored inside `<output_dir>/<run_id>/manifest.json`.
@@ -503,7 +509,9 @@ pub fn execute_pipeline_blocking<F>(
                 manifest.concept_raw_png = Some(CONCEPT_RAW_FILENAME.to_string());
             }
             manifest.stage1_secs = Some(elapsed);
-            if let Err(err) = manifest.save_to_dir(&run_dir) {
+            if job.write_legacy_manifest
+                && let Err(err) = manifest.save_to_dir(&run_dir)
+            {
                 emit(tx, on_event, AppEvent::Log(LogLevel::Warn, err));
             }
 
@@ -529,7 +537,9 @@ pub fn execute_pipeline_blocking<F>(
                 return;
             }
             manifest.concept_rgba_png = Some(CONCEPT_RGBA_FILENAME.to_string());
-            let _ = manifest.save_to_dir(&run_dir);
+            if job.write_legacy_manifest {
+                let _ = manifest.save_to_dir(&run_dir);
+            }
         }
         PipelineExecutionMode::FromModel3D {
             model_glb,
@@ -554,7 +564,9 @@ pub fn execute_pipeline_blocking<F>(
                 return;
             }
             manifest.model_glb = Some(MODEL_GLB_FILENAME.to_string());
-            let _ = manifest.save_to_dir(&run_dir);
+            if job.write_legacy_manifest {
+                let _ = manifest.save_to_dir(&run_dir);
+            }
         }
     }
 
@@ -619,7 +631,9 @@ pub fn execute_pipeline_blocking<F>(
         let elapsed = t0.elapsed().as_secs_f32();
         manifest.model_glb = Some(MODEL_GLB_FILENAME.to_string());
         manifest.stage2_secs = Some(elapsed);
-        if let Err(err) = manifest.save_to_dir(&run_dir) {
+        if job.write_legacy_manifest
+            && let Err(err) = manifest.save_to_dir(&run_dir)
+        {
             emit(tx, on_event, AppEvent::Log(LogLevel::Warn, err));
         }
 
@@ -705,6 +719,11 @@ pub fn execute_pipeline_blocking<F>(
         .ok()
         .and_then(|raw| serde_json::from_str::<SpritesheetMeta>(&raw).ok());
 
+    if !job.write_legacy_manifest && spritesheet_meta_path.is_file() {
+        // In Project Mode, spritesheet metadata lives directly inside `assetwright.json`
+        let _ = fs::remove_file(&spritesheet_meta_path);
+    }
+
     manifest.spritesheet_png = Some(SPRITESHEET_FILENAME.to_string());
     if spritesheet_meta_path.is_file() {
         manifest.spritesheet_meta_json = Some(SPRITESHEET_META_FILENAME.to_string());
@@ -713,7 +732,9 @@ pub fn execute_pipeline_blocking<F>(
     manifest.completed = true;
     manifest.view_side = job.config.view_side;
     manifest.frame_size = job.config.frame_size;
-    if let Err(err) = manifest.save_to_dir(&run_dir) {
+    if job.write_legacy_manifest
+        && let Err(err) = manifest.save_to_dir(&run_dir)
+    {
         emit(tx, on_event, AppEvent::Log(LogLevel::Warn, err));
     }
 
@@ -812,6 +833,30 @@ fn prepare_run_directory(
     job: &PipelineJob,
     prompt_for_slug: &str,
 ) -> Result<(PathBuf, RunManifest), String> {
+    if let Some(ref project_asset_dir) = job.target_asset_dir {
+        fs::create_dir_all(project_asset_dir).map_err(|e| {
+            format!(
+                "Failed to create project asset directory '{}': {e}",
+                project_asset_dir.display()
+            )
+        })?;
+        let run_id = project_asset_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("asset")
+            .to_string();
+        let mut manifest = RunManifest::new(
+            run_id,
+            job.raw_prompt.clone(),
+            job.refined_prompt.clone(),
+            &job.config,
+        );
+        if job.write_legacy_manifest {
+            manifest.save_to_dir(project_asset_dir)?;
+        }
+        return Ok((project_asset_dir.clone(), manifest));
+    }
+
     // Reuse existing run directory when re-running Stage 2/3 inside an established run folder
     let reuse_candidate = match &job.mode {
         PipelineExecutionMode::Full => None,
