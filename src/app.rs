@@ -1,5 +1,6 @@
 //! Root `eframe::App` implementation orchestrating the sidebar controls and 3 asset viewports.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -9,6 +10,7 @@ use std::time::Duration;
 use eframe::{CreationContext, egui};
 use egui_model_viewer::ModelViewer;
 
+use crate::art_director::{AssetPackPlan, GamePitchRequest};
 use crate::assets::{AssetKind, CreatureArchetype, PropAnimStyle, VfxPreset, classify_prompt_heuristic};
 use crate::config::{AppConfig, CameraMode, DEFAULT_CONFIG_FILE, ViewSide, expand_tilde};
 use crate::diagnostics::{DiagnosticReport, run_environment_diagnostics};
@@ -26,15 +28,27 @@ use crate::state::{
     PipelineStage, SpritesheetMeta, StepState, decode_color_image,
 };
 use crate::ui::animation_player::SpritesheetViewportLayout;
+use crate::ui::art_director_panel::{
+    ArtDirectorDialogState, ArtDirectorUiAction, show_art_director_window,
+};
 use crate::ui::project_panel::{
     ProjectDialogState, ProjectUiAction, pick_project_folder_or_file, show_new_project_modal,
     show_project_sidebar_card,
 };
+use crate::ui::scene_composer::{SceneComposerState, SceneSpriteEntry, show_scene_composer};
 use crate::ui::settings::{render_binary_badge, show_settings_window};
 use crate::ui::viewports::{
     ViewportActions, ViewportSettings, show_concept_viewport, show_model_3d_viewport,
     show_spritesheet_viewport,
 };
+
+/// Active central workspace tab (`🖼 Studio` 3-pane asset inspector vs. `🕹 Scene` mockup stage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceTab {
+    #[default]
+    AssetStudio,
+    SceneComposer,
+}
 
 /// Main desktop application state.
 pub struct AssetWrightApp {
@@ -71,6 +85,14 @@ pub struct AssetWrightApp {
     project_dialog: ProjectDialogState,
     active_pipeline_asset_id: Option<String>,
     pending_project_texture_sync: bool,
+
+    art_director_dialog: ArtDirectorDialogState,
+    workspace_tab: WorkspaceTab,
+    scene_composer: SceneComposerState,
+    scene_entries_cache: Vec<SceneSpriteEntry>,
+    scene_cache_dirty: bool,
+    batch_queue: VecDeque<String>,
+    batch_total: usize,
 
     diagnostics_running: bool,
     diagnostics_report: Option<DiagnosticReport>,
@@ -140,6 +162,13 @@ impl AssetWrightApp {
             project_dialog: ProjectDialogState::default(),
             active_pipeline_asset_id: None,
             pending_project_texture_sync: false,
+            art_director_dialog: ArtDirectorDialogState::default(),
+            workspace_tab: WorkspaceTab::AssetStudio,
+            scene_composer: SceneComposerState::default(),
+            scene_entries_cache: Vec::new(),
+            scene_cache_dirty: true,
+            batch_queue: VecDeque::new(),
+            batch_total: 0,
             diagnostics_running: false,
             diagnostics_report: None,
             event_tx,
@@ -272,10 +301,116 @@ impl AssetWrightApp {
         self.project = None;
         self.active_pipeline_asset_id = None;
         self.pending_project_texture_sync = false;
+        self.scene_entries_cache.clear();
+        self.scene_cache_dirty = false;
+        self.batch_queue.clear();
+        self.batch_total = 0;
+        self.workspace_tab = WorkspaceTab::AssetStudio;
         self.config.clear_active_project();
         self.persist_config();
         self.logs
             .push(LogLevel::Info, "Closed project (switched to Scratch Mode).");
+    }
+
+    pub fn workspace_tab(&self) -> WorkspaceTab {
+        self.workspace_tab
+    }
+
+    pub fn set_workspace_tab(&mut self, tab: WorkspaceTab) {
+        self.workspace_tab = tab;
+    }
+
+    pub fn scene_rendered_count(&self) -> usize {
+        self.scene_entries_cache.len()
+    }
+
+    pub fn batch_remaining(&self) -> usize {
+        self.batch_queue.len()
+    }
+
+    /// Spawns the Phase 5 AI Art Director planner on a background thread (with instant offline fallback).
+    pub fn spawn_art_director_plan(&mut self, req: GamePitchRequest, ctx: egui::Context) {
+        if self.art_director_dialog.planning_busy {
+            return;
+        }
+        self.art_director_dialog.planning_busy = true;
+        self.art_director_dialog.request = req.clone();
+        self.logs.push(
+            LogLevel::Stage,
+            format!(
+                "Planning Asset Pack & Style Bible from game pitch ({})...",
+                req.scope.label()
+            ),
+        );
+
+        let llm_cfg = self.build_llm_client_config();
+        let tx = self.event_tx.clone();
+        thread::spawn(move || {
+            let plan = LlmClient::new(llm_cfg)
+                .map(|c| c.plan_asset_pack(&req))
+                .unwrap_or_else(|_| crate::art_director::generate_offline_pack_plan(&req));
+            let _ = tx.send(AppEvent::ArtDirectorPlanReady(plan));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Populates the open project (or creates a new project folder if none is open) with `plan`,
+    /// and optionally starts unattended sequential batch generation across all queued rows.
+    pub fn apply_pack_plan_and_optionally_run(
+        &mut self,
+        plan: AssetPackPlan,
+        start_batch: bool,
+        ctx: &egui::Context,
+    ) -> Result<Vec<String>, ProjectError> {
+        if self.project.is_none() {
+            let parent_dir = if self.project_dialog.new_project_parent_dir.trim() != "projects"
+                && !self.project_dialog.new_project_parent_dir.trim().is_empty()
+            {
+                expand_tilde(&self.project_dialog.new_project_parent_dir)
+            } else if self.config.output_dir.trim() != "generated_assets" {
+                expand_tilde(&self.config.output_dir).join("projects")
+            } else {
+                PathBuf::from("projects")
+            };
+            self.create_project(&parent_dir, &plan.project_title)?;
+        }
+
+        let pitch = self.art_director_dialog.request.pitch.clone();
+        let base_seed = self.config.seed;
+        let queued_ids = {
+            let ws = self.project.as_mut().ok_or_else(|| {
+                ProjectError::Invalid("Project workspace unavailable.".to_string())
+            })?;
+            ws.apply_asset_pack_plan(&plan, &pitch, base_seed)?
+        };
+
+        self.scene_cache_dirty = true;
+        self.restore_state_from_active_project_asset();
+        self.sync_pending_project_textures(ctx);
+
+        self.logs.push(
+            LogLevel::Stage,
+            format!(
+                "Applied Style Bible & {} asset(s) to project '{}' ({} queued).",
+                plan.assets.len(),
+                plan.project_title,
+                queued_ids.len()
+            ),
+        );
+
+        if start_batch && !queued_ids.is_empty() {
+            self.batch_total = queued_ids.len();
+            self.batch_queue = queued_ids.iter().skip(1).cloned().collect();
+            if self.select_project_asset(&queued_ids[0]) {
+                self.sync_pending_project_textures(ctx);
+            }
+            self.spawn_full_generation(ctx.clone());
+        } else {
+            self.batch_queue.clear();
+            self.batch_total = 0;
+        }
+
+        Ok(queued_ids)
     }
 
     /// Switches the active asset inside the currently open project.
@@ -325,6 +460,7 @@ impl AssetWrightApp {
             .ok_or_else(|| ProjectError::Invalid("No active asset selected.".to_string()))?;
         let copy = ws.duplicate_asset(&active_id)?;
         let id = copy.id.clone();
+        self.scene_cache_dirty = true;
         self.restore_state_from_active_project_asset();
         self.logs.push(
             LogLevel::Info,
@@ -343,6 +479,7 @@ impl AssetWrightApp {
             ProjectError::Invalid("No project is currently open.".to_string())
         })?;
         ws.delete_asset(asset_id, remove_files)?;
+        self.scene_cache_dirty = true;
         self.restore_state_from_active_project_asset();
         Ok(())
     }
@@ -358,6 +495,7 @@ impl AssetWrightApp {
         })?;
         let imported = ws.import_v01_run_folder(run_dir)?;
         let id = imported.id.clone();
+        self.scene_cache_dirty = true;
         self.restore_state_from_active_project_asset();
         self.logs.push(
             LogLevel::Stage,
@@ -372,6 +510,7 @@ impl AssetWrightApp {
             .session
             .apply_to_viewports(&mut self.viewport_settings);
         self.project = Some(ws);
+        self.scene_cache_dirty = true;
         self.config.record_recent_project(&root);
         self.persist_config();
         self.restore_state_from_active_project_asset();
@@ -568,10 +707,28 @@ impl AssetWrightApp {
         let ctx = ui.ctx().clone();
         self.sync_pending_project_textures(&ctx);
         self.drain_events(&ctx);
+        self.sync_scene_composer_cache(&ctx);
 
         let mut proj_action = ProjectUiAction::default();
         show_new_project_modal(&ctx, &mut self.project_dialog, &mut proj_action);
         self.apply_project_ui_action(&ctx, proj_action);
+
+        let mut ad_action = ArtDirectorUiAction::default();
+        show_art_director_window(
+            &ctx,
+            &mut self.art_director_dialog,
+            self.stage.is_busy(),
+            self.batch_queue.len(),
+            &mut ad_action,
+        );
+        if let Some(req) = ad_action.request_llm_plan {
+            self.spawn_art_director_plan(req, ctx.clone());
+        }
+        if let Some((plan, start_batch)) = ad_action.apply_plan_to_project
+            && let Err(err) = self.apply_pack_plan_and_optionally_run(plan, start_batch, &ctx)
+        {
+            self.logs.push(LogLevel::Error, err.to_string());
+        }
 
         let settings_action = show_settings_window(
             &ctx,
@@ -868,6 +1025,8 @@ impl AssetWrightApp {
 
     /// Terminates any currently running Python or Blender subprocess cleanly.
     pub fn cancel_active_pipeline(&mut self) {
+        self.batch_queue.clear();
+        self.batch_total = 0;
         if !self.stage.is_busy() {
             return;
         }
@@ -884,19 +1043,26 @@ impl AssetWrightApp {
         self.cancel_handle = fresh_cancel.clone();
 
         self.sync_ui_to_active_project_asset_and_save();
-        let (target_asset_dir, active_id) = match self.project.as_ref() {
-            Some(ws) => match ws.active_asset() {
-                Some(entry) => (Some(ws.asset_abs_dir(entry)), Some(entry.id.clone())),
-                None => (None, None),
-            },
-            None => (None, None),
+        let (target_asset_dir, active_id, decorated_refined) = match self.project.as_ref() {
+            Some(ws) => {
+                let decorated = if ws.config().style_bible.enabled {
+                    ws.config().style_bible.decorate_prompt(&self.refined_prompt)
+                } else {
+                    self.refined_prompt.clone()
+                };
+                match ws.active_asset() {
+                    Some(entry) => (Some(ws.asset_abs_dir(entry)), Some(entry.id.clone()), decorated),
+                    None => (None, None, decorated),
+                }
+            }
+            None => (None, None, self.refined_prompt.clone()),
         };
         self.active_pipeline_asset_id = active_id;
 
         let write_legacy_manifest = target_asset_dir.is_none();
         let job = PipelineJob {
             raw_prompt: self.raw_prompt.clone(),
-            refined_prompt: self.refined_prompt.clone(),
+            refined_prompt: decorated_refined,
             config: self.config.clone(),
             scripts: self.scripts.clone(),
             mode,
@@ -1164,6 +1330,19 @@ impl AssetWrightApp {
                         format!("Detected asset pipeline: {}", detected.label()),
                     );
                 }
+                AppEvent::ArtDirectorPlanReady(plan) => {
+                    self.art_director_dialog.planning_busy = false;
+                    self.logs.push(
+                        LogLevel::Stage,
+                        format!(
+                            "AI Art Director proposed '{}' ({} assets, {} palette colors).",
+                            plan.project_title,
+                            plan.assets.len(),
+                            plan.style_bible.palette_hex.len()
+                        ),
+                    );
+                    self.art_director_dialog.current_plan = Some(plan);
+                }
                 AppEvent::PromptRefineStream(upd) => {
                     self.llm_thinking_chars = upd.thinking_chars;
                     if !upd.preview_text.is_empty() {
@@ -1252,6 +1431,7 @@ impl AssetWrightApp {
                 }
                 AppEvent::PipelineCompleted { run_dir } => {
                     self.stage = PipelineStage::Completed;
+                    self.scene_cache_dirty = true;
                     self.logs.push(
                         LogLevel::Stage,
                         format!("All character assets saved to {}", run_dir.display()),
@@ -1259,8 +1439,37 @@ impl AssetWrightApp {
                     self.last_run_dir = Some(run_dir);
                     self.active_pipeline_asset_id = None;
                     self.refresh_recent_runs();
+
+                    // Unattended Phase 5 Multi-Asset Batch Queue advancement
+                    if let Some(next_id) = self.batch_queue.pop_front() {
+                        let done_idx = self
+                            .batch_total
+                            .saturating_sub(self.batch_queue.len());
+                        self.logs.push(
+                            LogLevel::Stage,
+                            format!(
+                                "📦 Batch Queue ({done_idx}/{}): advancing to asset '{next_id}'...",
+                                self.batch_total
+                            ),
+                        );
+                        if self.select_project_asset(&next_id) {
+                            self.sync_pending_project_textures(ctx);
+                            self.spawn_full_generation(ctx.clone());
+                        }
+                    } else if self.batch_total > 0 {
+                        self.logs.push(
+                            LogLevel::Stage,
+                            format!(
+                                "🎉 Completed full Asset Pack batch ({} assets)! Open 🕹 Scene to preview together.",
+                                self.batch_total
+                            ),
+                        );
+                        self.batch_total = 0;
+                    }
                 }
                 AppEvent::PipelineFailed { stage, error } => {
+                    self.batch_queue.clear();
+                    self.batch_total = 0;
                     match stage.as_str() {
                         "image" => self.progress.image_2d = StepState::Error(error.clone()),
                         "3d" => self.progress.model_3d = StepState::Error(error.clone()),
@@ -1274,6 +1483,8 @@ impl AssetWrightApp {
                         .push(LogLevel::Error, format!("Pipeline error ({stage}): {error}"));
                 }
                 AppEvent::PipelineCancelled => {
+                    self.batch_queue.clear();
+                    self.batch_total = 0;
                     if matches!(self.progress.image_2d, StepState::Running) {
                         self.progress.image_2d = StepState::Pending;
                     }
@@ -1399,6 +1610,62 @@ impl AssetWrightApp {
         let _ = ws.save_atomic();
     }
 
+    fn sync_scene_composer_cache(&mut self, ctx: &egui::Context) {
+        if self.workspace_tab != WorkspaceTab::SceneComposer || !self.scene_cache_dirty {
+            return;
+        }
+        self.scene_cache_dirty = false;
+        self.scene_entries_cache.clear();
+
+        let Some(ref ws) = self.project else {
+            return;
+        };
+        let options = if self.viewport_settings.spritesheet_pixel_crisp {
+            egui::TextureOptions::NEAREST
+        } else {
+            egui::TextureOptions::LINEAR
+        };
+
+        for asset in ws.assets() {
+            let Some(ref rel_sheet) = asset.spritesheet_png else {
+                continue;
+            };
+            let abs_sheet = ws.resolve_rel_path(rel_sheet);
+            if !abs_sheet.is_file() {
+                continue;
+            }
+            let Ok(color_img) = decode_color_image(&abs_sheet) else {
+                continue;
+            };
+            let [width, height] = color_img.size;
+            let tex = ctx.load_texture(
+                format!("scene_sprite_{}", asset.id),
+                color_img,
+                options,
+            );
+            let meta = asset.spritesheet_meta.clone().unwrap_or_else(|| SpritesheetMeta {
+                frame_width: width as u32,
+                frame_height: height as u32,
+                columns: 1,
+                camera_mode: "static".to_string(),
+                nine_slice_margins: None,
+                rows: Vec::new(),
+            });
+            self.scene_entries_cache.push(SceneSpriteEntry {
+                asset_id: asset.id.clone(),
+                name: asset.name.clone(),
+                kind: asset.asset_kind,
+                sheet: LoadedImageAsset {
+                    path: abs_sheet,
+                    texture: tex,
+                    width,
+                    height,
+                },
+                meta,
+            });
+        }
+    }
+
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("top_header_bar").show(ui, |ui| {
             ui.add_space(4.0);
@@ -1408,6 +1675,41 @@ impl AssetWrightApp {
                     ui.strong(format!("• 📁 {}", ws.config().project_name));
                 } else {
                     ui.weak("v0.2 • Scratch Mode");
+                }
+
+                ui.separator();
+                if ui
+                    .selectable_value(
+                        &mut self.workspace_tab,
+                        WorkspaceTab::AssetStudio,
+                        "🖼 Studio",
+                    )
+                    .on_hover_text("3-pane 2D / 3D / Spritesheet inspection studio")
+                    .clicked()
+                {}
+                if ui
+                    .selectable_value(
+                        &mut self.workspace_tab,
+                        WorkspaceTab::SceneComposer,
+                        "🕹 Scene",
+                    )
+                    .on_hover_text("Composite Parallax + Tileset + Animated Hero & Enemies on one mockup game stage")
+                    .clicked()
+                {
+                    self.scene_cache_dirty = true;
+                }
+
+                if ui
+                    .button("🎬 Game Idea Pack")
+                    .on_hover_text("AI Art Director: turn a 1-paragraph game pitch into a Style Bible + full multi-asset project kit")
+                    .clicked()
+                {
+                    self.art_director_dialog.open = true;
+                }
+
+                if self.batch_total > 0 && (self.stage.is_busy() || !self.batch_queue.is_empty()) {
+                    let cur = self.batch_total.saturating_sub(self.batch_queue.len());
+                    ui.weak(format!("📦 Batch {cur}/{}", self.batch_total));
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2000,6 +2302,16 @@ impl AssetWrightApp {
 
     fn render_central_viewports(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.workspace_tab == WorkspaceTab::SceneComposer {
+                show_scene_composer(
+                    ui,
+                    self.project.as_ref(),
+                    &self.scene_entries_cache,
+                    &mut self.scene_composer,
+                );
+                return;
+            }
+
             let mut actions = ViewportActions::default();
 
             let avail_rect = ui.available_rect_before_wrap();

@@ -230,6 +230,7 @@ pub enum AppEvent {
     Log(LogLevel, String),
     LlmHealthResult(Result<Vec<String>, String>),
     AssetKindClassified(crate::assets::AssetKind),
+    ArtDirectorPlanReady(crate::art_director::AssetPackPlan),
     PromptRefineStream(LlmStreamUpdate),
     PromptRefined(Result<String, String>),
     StageStarted(PipelineStage),

@@ -8,6 +8,10 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::art_director::{
+    ART_DIRECTOR_SYSTEM_PROMPT, AssetPackPlan, GamePitchRequest, generate_offline_pack_plan,
+    parse_llm_asset_pack_plan,
+};
 use crate::assets::{AssetKind, classify_prompt_heuristic, parse_llm_classification_token};
 
 /// System prompt engineered to produce character descriptions compatible with:
@@ -422,6 +426,61 @@ impl LlmClient {
             .unwrap_or_default();
         let cleaned = sanitize_refined_prompt(&raw_token);
         parse_llm_classification_token(&cleaned, raw_prompt)
+    }
+
+    /// Synthesizes a cohesive [`AssetPackPlan`] (Style Bible + Asset Bill of Materials) from
+    /// a [`GamePitchRequest`] via the localhost LLM, falling back deterministically to
+    /// [`generate_offline_pack_plan`] when the LLM is offline or returns malformed output.
+    pub fn plan_asset_pack(&self, req: &GamePitchRequest) -> AssetPackPlan {
+        let Ok(model) = self.resolve_active_model() else {
+            return generate_offline_pack_plan(req);
+        };
+        let url = format!("{}/chat/completions", self.cfg.normalized_base_url());
+        let target_count = match req.scope {
+            crate::art_director::PackScope::GameJamStarter => 6,
+            crate::art_director::PackScope::VerticalSlice => 10,
+        };
+        let user_prompt = format!(
+            "Game Pitch: {}\nCamera Perspective: {}\nVisual Aesthetic: {}\nTarget Asset Count: {target_count} cohesive assets covering hero, enemies, tileset, parallax background, props, and HUD/VFX.",
+            req.pitch.trim(),
+            req.camera_mode.label(),
+            req.aesthetic.label(),
+        );
+
+        let payload = ChatCompletionRequest {
+            model: &model,
+            messages: vec![
+                ChatMessage {
+                    role: "system",
+                    content: ART_DIRECTOR_SYSTEM_PROMPT,
+                },
+                ChatMessage {
+                    role: "user",
+                    content: &user_prompt,
+                },
+            ],
+            temperature: 0.35,
+            max_tokens: 3072,
+            stream: None,
+        };
+
+        let Ok(resp) = self.http.post(&url).json(&payload).send() else {
+            return generate_offline_pack_plan(req);
+        };
+        if !resp.status().is_success() {
+            return generate_offline_pack_plan(req);
+        }
+        let Ok(parsed) = resp.json::<ChatCompletionResponse>() else {
+            return generate_offline_pack_plan(req);
+        };
+        let raw_content = parsed
+            .choices
+            .into_iter()
+            .find_map(|c| c.message.content)
+            .unwrap_or_default();
+
+        parse_llm_asset_pack_plan(&raw_content, req)
+            .unwrap_or_else(|| generate_offline_pack_plan(req))
     }
 }
 

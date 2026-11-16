@@ -12,6 +12,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::art_director::{AestheticPreset, AssetPackPlan, StyleBible};
 use crate::assets::AssetKind;
 use crate::config::{AppConfig, CameraMode, ViewSide, default_animations_csv};
 use crate::pipeline::{
@@ -276,6 +277,7 @@ pub struct ProjectConfig {
     pub updated_at: String,
     pub notes: String,
     pub game_concept: String,
+    pub style_bible: StyleBible,
     pub defaults: ProjectDefaults,
     pub session: ProjectSessionState,
     pub assets: Vec<ProjectAssetEntry>,
@@ -291,6 +293,7 @@ impl Default for ProjectConfig {
             updated_at: now,
             notes: String::new(),
             game_concept: String::new(),
+            style_bible: StyleBible::default(),
             defaults: ProjectDefaults::default(),
             session: ProjectSessionState::default(),
             assets: Vec::new(),
@@ -363,6 +366,7 @@ impl ProjectWorkspace {
             updated_at: now,
             notes: String::new(),
             game_concept: String::new(),
+            style_bible: StyleBible::default(),
             defaults,
             session,
             assets: vec![starter_asset],
@@ -756,6 +760,85 @@ impl ProjectWorkspace {
         self.config.assets.push(entry.clone());
         self.save_atomic()?;
         Ok(entry)
+    }
+
+    /// Populates this project with an [`AssetPackPlan`] (updating `project_name`, `style_bible`,
+    /// and adding each planned asset row with shared camera/palette/scale rules). Returns the
+    /// ordered list of `asset_id`s marked `queued == true` for unattended batch generation.
+    pub fn apply_asset_pack_plan(
+        &mut self,
+        plan: &AssetPackPlan,
+        pitch_notes: &str,
+        base_seed: u64,
+    ) -> Result<Vec<String>, ProjectError> {
+        if !plan.project_title.trim().is_empty() {
+            self.config.project_name = plan.project_title.trim().to_string();
+        }
+        if !pitch_notes.trim().is_empty() {
+            self.config.game_concept = pitch_notes.trim().to_string();
+        }
+        self.config.style_bible = plan.style_bible.clone();
+        self.config.defaults.camera_mode = plan.style_bible.camera_mode;
+        self.config.defaults.cel_shade =
+            matches!(plan.style_bible.aesthetic, AestheticPreset::CelShadedToon);
+
+        // Remove untouched empty starter placeholder (`main_character`) if this is a brand-new project
+        if self.config.assets.len() == 1 {
+            let only = &self.config.assets[0];
+            if !only.completed
+                && only.raw_prompt.trim().is_empty()
+                && only.refined_prompt.trim().is_empty()
+                && only.concept_rgba_png.is_none()
+                && only.model_glb.is_none()
+                && only.spritesheet_png.is_none()
+            {
+                let stale_dir = self.asset_abs_dir(only);
+                if stale_dir.starts_with(&self.root_dir) && stale_dir != self.root_dir {
+                    let _ = fs::remove_dir_all(&stale_dir);
+                }
+                self.config.assets.clear();
+            }
+        }
+
+        let mut queued_ids = Vec::new();
+        let mut first_added_id: Option<String> = None;
+
+        for (idx, row) in plan.assets.iter().enumerate() {
+            let clean_name = if row.name.trim().is_empty() {
+                format!("Pack Asset {}", idx + 1)
+            } else {
+                row.name.trim().to_string()
+            };
+            let id = self.next_unique_asset_id(&clean_name);
+            let mut entry = ProjectAssetEntry::new(
+                id.clone(),
+                clean_name,
+                &self.config.defaults,
+                base_seed.wrapping_add(idx as u64),
+            );
+            entry.asset_kind = row.asset_kind;
+            entry.raw_prompt = row.prompt.trim().to_string();
+            entry.refined_prompt = row.prompt.trim().to_string();
+            entry.camera_mode = plan.style_bible.camera_mode;
+            entry.cel_shade = self.config.defaults.cel_shade;
+            entry.frame_size = row.frame_size.clamp(16, 512);
+            entry.pixel_art = plan.style_bible.build_pixel_art_config(entry.frame_size);
+
+            fs::create_dir_all(self.asset_abs_dir(&entry))?;
+            if first_added_id.is_none() {
+                first_added_id = Some(id.clone());
+            }
+            if row.queued {
+                queued_ids.push(id.clone());
+            }
+            self.config.assets.push(entry);
+        }
+
+        if let Some(sel) = queued_ids.first().cloned().or(first_added_id) {
+            self.config.session.active_asset_id = Some(sel);
+        }
+        self.save_atomic()?;
+        Ok(queued_ids)
     }
 
     fn next_unique_asset_id(&self, label: &str) -> String {
