@@ -260,3 +260,117 @@ bpy.ops.export_scene.gltf(filepath=r"{glb_out}", export_format='GLB')
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn integration_humanoid_rigger_prevents_leg_protrusion_and_arm_bleed() {
+    let root = repo_root();
+    let scripts_dir = root.join("scripts");
+
+    let verify_py = format!(
+        r#"
+import math, sys
+sys.path.insert(0, {scripts_dir:?})
+import blender_3d_to_spritesheet as rig
+
+verts = []
+tris = []
+
+def add_prism(x0, x1, y0, y1, z0, z1, nz=14, nx=4):
+    ring = []
+    for i in range(nx): ring.append((x0 + (x1 - x0) * (i / nx), y0))
+    for i in range(nx): ring.append((x1, y0 + (y1 - y0) * (i / nx)))
+    for i in range(nx): ring.append((x1 - (x1 - x0) * (i / nx), y1))
+    for i in range(nx): ring.append((x0, y1 - (y1 - y0) * (i / nx)))
+    nr = len(ring)
+    base = len(verts)
+    for kz in range(nz + 1):
+        z = z0 + (z1 - z0) * (kz / nz)
+        for px, py in ring:
+            verts.append((px, py, z))
+    for kz in range(nz):
+        for k in range(nr):
+            kn = (k + 1) % nr
+            a, b, c, d = base + kz * nr + k, base + kz * nr + kn, base + (kz + 1) * nr + kn, base + (kz + 1) * nr + k
+            tris.append((a, b, c))
+            tris.append((a, c, d))
+    return base, (nz + 1) * nr
+
+# Torso + Head + tall thin antenna spike above z=1.56..1.76
+add_prism(-0.18, +0.18, -0.10, +0.10, 0.72, 1.56, nz=14, nx=4)
+add_prism(-0.12, -0.10, -0.01, +0.01, 1.56, 1.76, nz=4, nx=2)
+
+# Wide armored Left & Right legs extending past |vx| > 0.30 * wingspan (triggers old in_hand_zone bug!)
+leg_l_start, leg_l_cnt = add_prism(+0.03, +0.28, -0.10, +0.10, 0.00, 0.76, nz=16, nx=4)
+leg_r_start, leg_r_cnt = add_prism(-0.28, -0.03, -0.10, +0.10, 0.00, 0.76, nz=16, nx=4)
+
+# Relaxed A-pose arms (wingspan ~ 0.88, so outer leg at 0.28 is 0.318 * w > 0.25 * w!)
+def add_arm(sign):
+    base = len(verts)
+    for kz in range(15):
+        t = kz / 14.0
+        cx_a = sign * (0.18 + 0.24 * t)
+        cz_a = 1.18 - 0.58 * t
+        for dx, dy in [(-0.04, -0.04), (0.04, -0.04), (0.04, 0.04), (-0.04, 0.04)]:
+            verts.append((cx_a + dx, dy, cz_a))
+    for kz in range(14):
+        for k in range(4):
+            kn = (k + 1) % 4
+            a, b, c, d = base + kz * 4 + k, base + kz * 4 + kn, base + (kz + 1) * 4 + kn, base + (kz + 1) * 4 + k
+            tris.append((a, b, c))
+            tris.append((a, c, d))
+    return base
+
+arm_l_base = add_arm(+1.0)
+arm_r_base = add_arm(-1.0)
+
+# Also inject an accidental fused Stage-2 bridge between Right Hand tip and Right Outer Thigh!
+v_hand = arm_r_base + 14 * 4
+v_thigh = min(range(leg_r_start, leg_r_start + leg_r_cnt), key=lambda i: (verts[i][0] + 0.28) ** 2 + (verts[i][2] - 0.60) ** 2)
+tris.append((v_hand, v_hand + 1, v_thigh))
+
+xs, ys, zs = [v[0] for v in verts], [v[1] for v in verts], [v[2] for v in verts]
+bounds = {{
+    "min_x": min(xs), "max_x": max(xs),
+    "min_y": min(ys), "max_y": max(ys),
+    "min_z": min(zs), "max_z": max(zs),
+    "height": max(zs) - min(zs),
+    "wingspan": max(xs) - min(xs),
+    "center_x": 0.5 * (min(xs) + max(xs)),
+    "center_y": 0.5 * (min(ys) + max(ys)),
+    "center_z": 0.5 * (min(zs) + max(zs)),
+}}
+
+topo = rig.analyze_humanoid_topology(verts, tris, bounds)
+# 1. Thin antenna spike must not inflate body_h to full raw height (1.76)
+assert topo["body_h"] < 1.64, f"Expected antenna-filtered body_h < 1.64, got {{topo['body_h']}}"
+
+bones_spec, clean_tris, weights, bad_tris = rig.compute_humanoid_rig_and_weights(verts, tris, bounds)
+bone_names = [bn for bn, _h, _t, _p in bones_spec]
+forearm_indices = [i for i, bn in enumerate(bone_names) if "Forearm" in bn or "UpperArm" in bn]
+
+# 2. Accidental hand-to-thigh bridge triangle must be detected & removed
+assert len(bad_tris) >= 1, "Expected accidental hand-to-thigh bridge triangle to be flagged"
+assert len(clean_tris) < len(tris)
+
+# 3. ZERO leg/knee/thigh vertices below z=0.68 may receive any Forearm or UpperArm weight!
+for leg_vi in range(leg_l_start, leg_r_start + leg_r_cnt):
+    if verts[leg_vi][2] < 0.68:
+        arm_w = sum(weights[leg_vi][bi] for bi in forearm_indices)
+        assert arm_w == 0.0, f"Leg vertex {{leg_vi}} at {{verts[leg_vi]}} leaked arm weight {{arm_w}}"
+
+print("OK: zero leg-to-arm weight bleed and clean bridge removal verified.")
+"#,
+        scripts_dir = scripts_dir.to_string_lossy()
+    );
+
+    let out = Command::new("python3")
+        .args(["-c", &verify_py])
+        .output()
+        .expect("run python3 humanoid rigging topology regression test");
+    assert!(
+        out.status.success(),
+        "Humanoid rigger topology test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -6,15 +6,28 @@ Usage:
 """
 
 import argparse
+from collections import deque
+import heapq
 import json
 import math
 import sys
 from pathlib import Path
 
-import numpy as np
-import bpy
-from bpy_extras.object_utils import world_to_camera_view
-from mathutils import Vector, Euler, Matrix
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+try:
+    import bmesh
+    import bpy
+    from bpy_extras.object_utils import world_to_camera_view
+    from mathutils import Vector, Euler, Matrix
+except ImportError:
+    bmesh = None
+    bpy = None
+    world_to_camera_view = None
+    Vector = Euler = Matrix = None
 
 # Rest mesh is in a ~40-deg A-pose.
 # ~0.40 rad (~23 deg) inward adduction brings the arms cleanly down to the sides.
@@ -277,110 +290,691 @@ def import_and_prepare_mesh(model_path: Path):
     return char_obj, bounds
 
 
-def assign_robust_distance_weights(char_obj, armature_obj, b, falloff_scale=0.065):
-    """Fail-safe capsule weight assignment with anatomical height & width guards."""
-    mesh = char_obj.data
-    num_verts = len(mesh.vertices)
-    verts = np.empty((num_verts, 3), dtype=np.float64)
-    mesh.vertices.foreach_get("co", verts.ravel())
+def _smooth_pos(x: float) -> float:
+    return x if x > 0.0 else 0.0
 
-    mat_world = np.array(char_obj.matrix_world, dtype=np.float64)
-    verts_w = (verts @ mat_world[:3, :3].T) + mat_world[:3, 3]
 
-    bones = armature_obj.data.bones
-    bone_names = [bone.name for bone in bones]
-    num_bones = len(bones)
+def _find_underarm_split_x(canon_pos, canon_part, cx: float, min_z: float, body_h: float, w: float, side_sign: float) -> float:
+    """Locates the horizontal underarm gap separating the torso/waist from a hanging A-pose arm."""
+    z0 = min_z + 0.50 * body_h
+    z1 = min_z + 0.65 * body_h
+    xs = sorted(
+        (canon_pos[u][0] - cx) * side_sign
+        for u in range(len(canon_pos))
+        if canon_part[u] == 1 and z0 <= canon_pos[u][2] <= z1 and (canon_pos[u][0] - cx) * side_sign > 0.05 * w
+    )
+    if len(xs) >= 10:
+        best_gap = 0.0
+        best_mid = w * 0.24
+        for i in range(len(xs) - 1):
+            if xs[i] > 0.12 * w and xs[i + 1] < 0.44 * w:
+                gap = xs[i + 1] - xs[i]
+                if gap > best_gap:
+                    best_gap = gap
+                    best_mid = 0.5 * (xs[i] + xs[i + 1])
+        if best_gap > 0.015 * w:
+            return best_mid
+    return w * 0.24
 
-    char_obj.vertex_groups.clear()
-    vgroups = {name: char_obj.vertex_groups.new(name=name) for name in bone_names}
 
-    arm_mat = armature_obj.matrix_world
-    dist_sq_matrix = np.zeros((num_verts, num_bones), dtype=np.float64)
+def analyze_humanoid_topology(verts_w, tris, b):
+    """Analyzes welded 3D surface topology and cross-section silhouettes to:
+    1. Measure true head crown height (`body_h`), ignoring thin helmet antennas/plumes/horns.
+    2. Topologically separate `BODY_OR_LEG` (1) from `FREE_ARM_L` (2) and `FREE_ARM_R` (3) below
+       the armpit so wide thighs, knee pads, boots, or hip pouches NEVER bleed onto `Forearm`.
+    3. Flag tiny floating marching-cubes crumbs (`-1`) and accidental Stage-2 hand-to-thigh bridges.
+    4. Detect separated Left (`1`) vs. Right (`2`) leg islands below the groin so inner thighs do
+       not bind to stationary `Pelvis`.
+    5. Compute adaptive 11-bone `CharArmature` joint coordinates tailored to the mesh's anatomy.
+    """
+    n = len(verts_w)
+    cx, cy = b["center_x"], b["center_y"]
+    min_z, max_z = b["min_z"], b["max_z"]
+    raw_h = max(1e-4, b["height"])
+    w = max(1e-4, b["wingspan"])
 
+    # 1. Crown-of-head Z-profile (prevents thin helmet antennas/horns from skewing shoulder/hip heights)
+    num_bins = 50
+    bin_spans = [0.0] * num_bins
+    bin_xs = [[] for _ in range(num_bins)]
+    for vx, _vy, vz in verts_w:
+        bi = min(num_bins - 1, max(0, int(((vz - min_z) / raw_h) * num_bins)))
+        bin_xs[bi].append(vx - cx)
+    for bi in range(num_bins):
+        if len(bin_xs[bi]) >= 6:
+            s = sorted(bin_xs[bi])
+            lo = s[max(0, int(0.03 * (len(s) - 1)))]
+            hi = s[min(len(s) - 1, int(0.97 * (len(s) - 1)))]
+            bin_spans[bi] = hi - lo
+
+    torso_spans = [bin_spans[bi] for bi in range(22, 38) if bin_spans[bi] > 0.0]
+    ref_torso_span = sorted(torso_spans)[len(torso_spans) // 2] if torso_spans else w * 0.45
+    top_head_bin = num_bins - 1
+    for bi in range(num_bins - 1, int(num_bins * 0.78), -1):
+        if bin_spans[bi] >= ref_torso_span * 0.22:
+            top_head_bin = bi
+            break
+    body_max_z = max(
+        min_z + raw_h * 0.82,
+        min(max_z, min_z + raw_h * min(1.0, (top_head_bin + 1.0) / num_bins)),
+    )
+    body_h = max(1e-4, body_max_z - min_z)
+
+    # 2. Weld coincident 3D vertices (stitches glTF UV/material seams into a unified surface graph)
+    inv_cell = 10000.0 / body_h
+    pos_to_canon = {}
+    v_to_canon = [0] * n
+    canon_pos = []
+    for i, (vx, vy, vz) in enumerate(verts_w):
+        key = (round(vx * inv_cell), round(vy * inv_cell), round(vz * inv_cell))
+        c = pos_to_canon.get(key)
+        if c is None:
+            c = len(canon_pos)
+            pos_to_canon[key] = c
+            canon_pos.append((vx, vy, vz))
+        v_to_canon[i] = c
+
+    m = len(canon_pos)
+    adj_sets = [set() for _ in range(m)]
+    for i0, i1, i2 in tris:
+        c0, c1, c2 = v_to_canon[i0], v_to_canon[i1], v_to_canon[i2]
+        if c0 != c1:
+            adj_sets[c0].add(c1)
+            adj_sets[c1].add(c0)
+        if c1 != c2:
+            adj_sets[c1].add(c2)
+            adj_sets[c2].add(c1)
+        if c2 != c0:
+            adj_sets[c2].add(c0)
+            adj_sets[c0].add(c2)
+    adj = [list(s) for s in adj_sets]
+
+    # 3. Sub-armpit connected-island classification (`z < armpit_z`)
+    armpit_z = min_z + body_h * 0.66
+    canon_part = [0] * m
+    vis = [False] * m
+    for u in range(m):
+        if canon_pos[u][2] >= armpit_z or vis[u]:
+            continue
+        q = deque([u])
+        vis[u] = True
+        comp = []
+        c_min_z = c_max_z = canon_pos[u][2]
+        c_min_ax = abs(canon_pos[u][0] - cx)
+        c_sum_vx = 0.0
+        while q:
+            cur = q.popleft()
+            comp.append(cur)
+            px, _py, pz = canon_pos[cur]
+            if pz < c_min_z:
+                c_min_z = pz
+            if pz > c_max_z:
+                c_max_z = pz
+            ax = abs(px - cx)
+            if ax < c_min_ax:
+                c_min_ax = ax
+            c_sum_vx += px - cx
+            for nb in adj[cur]:
+                if canon_pos[nb][2] < armpit_z and not vis[nb]:
+                    vis[nb] = True
+                    q.append(nb)
+
+        if (
+            m >= 2000
+            and len(comp) < max(12, int(0.0015 * m))
+            and (c_max_z - c_min_z) < 0.05 * body_h
+            and c_min_z > min_z + 0.02 * body_h
+        ):
+            tag = -1  # Tiny disconnected marching-cubes floater crumb
+        elif c_min_z < min_z + 0.20 * body_h or c_min_ax < 0.14 * w:
+            tag = 1  # Central torso / pelvis / legs
+        else:
+            tag = 2 if (c_sum_vx / len(comp)) >= 0.0 else 3  # Free Left or Right arm
+
+        for k in comp:
+            canon_part[k] = tag
+
+    # 3b. Euclidean-Dijkstra Voronoi fallback if Stage 2 fused a fingertip onto the outer thigh/hip
+    min_arm_verts = max(3, int(0.002 * m))
+    has_l_arm = sum(1 for p in canon_part if p == 2) >= min_arm_verts
+    has_r_arm = sum(1 for p in canon_part if p == 3) >= min_arm_verts
+    if m >= 64 and (not has_l_arm or not has_r_arm):
+        split_l = _find_underarm_split_x(canon_pos, canon_part, cx, min_z, body_h, w, +1.0)
+        split_r = _find_underarm_split_x(canon_pos, canon_part, cx, min_z, body_h, w, -1.0)
+        pq = []
+        best_dist = [1e30] * m
+        geo_tag = [0] * m
+        core_half_x = min(split_l, split_r) * 0.88
+        for u in range(m):
+            if canon_part[u] != 1:
+                continue
+            vx = canon_pos[u][0] - cx
+            pz = canon_pos[u][2]
+            if pz < min_z + 0.24 * body_h or abs(vx) < core_half_x:
+                geo_tag[u] = 1
+                best_dist[u] = 0.0
+                heapq.heappush(pq, (0.0, u))
+            elif not has_l_arm and (
+                (pz >= armpit_z - 0.06 * body_h and vx > split_l)
+                or (pz >= min_z + 0.24 * body_h and vx > 0.43 * w)
+            ):
+                geo_tag[u] = 2
+                best_dist[u] = 0.0
+                heapq.heappush(pq, (0.0, u))
+            elif not has_r_arm and (
+                (pz >= armpit_z - 0.06 * body_h and vx < -split_r)
+                or (pz >= min_z + 0.24 * body_h and vx < -0.43 * w)
+            ):
+                geo_tag[u] = 3
+                best_dist[u] = 0.0
+                heapq.heappush(pq, (0.0, u))
+
+        if any(t in (2, 3) for t in geo_tag):
+            while pq:
+                d_cur, cur = heapq.heappop(pq)
+                if d_cur > best_dist[cur] + 1e-9:
+                    continue
+                ct = geo_tag[cur]
+                p_cur = canon_pos[cur]
+                for nb in adj[cur]:
+                    if canon_part[nb] != 1:
+                        continue
+                    nd = d_cur + math.dist(p_cur, canon_pos[nb])
+                    if nd + 1e-9 < best_dist[nb]:
+                        best_dist[nb] = nd
+                        geo_tag[nb] = ct
+                        heapq.heappush(pq, (nd, nb))
+            for u in range(m):
+                if canon_part[u] == 1 and geo_tag[u] in (2, 3):
+                    canon_part[u] = geo_tag[u]
+
+    # Flag triangles belonging to floater crumbs (-1) or accidental hand-to-leg bridges below 0.56 * body_h
+    bad_tri_indices = []
+    bridge_cut_z = min_z + 0.56 * body_h
+    severed_any_bridge = False
+    for ti, (i0, i1, i2) in enumerate(tris):
+        c0, c1, c2 = v_to_canon[i0], v_to_canon[i1], v_to_canon[i2]
+        ps = (canon_part[c0], canon_part[c1], canon_part[c2])
+        if -1 in ps:
+            bad_tri_indices.append(ti)
+            continue
+        if 1 in ps and (2 in ps or 3 in ps):
+            if max(canon_pos[c0][2], canon_pos[c1][2], canon_pos[c2][2]) < bridge_cut_z:
+                bad_tri_indices.append(ti)
+                severed_any_bridge = True
+                for a, d in ((c0, c1), (c1, c2), (c2, c0)):
+                    if canon_part[a] != canon_part[d]:
+                        adj_sets[a].discard(d)
+                        adj_sets[d].discard(a)
+    if severed_any_bridge:
+        adj = [list(s) for s in adj_sets]
+
+    # 4. Sub-crotch Left vs. Right leg island separation (`z < crotch_z`)
+    crotch_z = min_z + body_h * 0.42
+    canon_leg = [0] * m
+    vis_l = [False] * m
+    leg_comps = []
+    for u in range(m):
+        if canon_part[u] != 1 or canon_pos[u][2] >= crotch_z or vis_l[u]:
+            continue
+        q = deque([u])
+        vis_l[u] = True
+        comp = []
+        c_min_z = canon_pos[u][2]
+        min_vx = max_vx = canon_pos[u][0] - cx
+        sum_vx = 0.0
+        while q:
+            cur = q.popleft()
+            comp.append(cur)
+            vx = canon_pos[cur][0] - cx
+            pz = canon_pos[cur][2]
+            if pz < c_min_z:
+                c_min_z = pz
+            if vx < min_vx:
+                min_vx = vx
+            if vx > max_vx:
+                max_vx = vx
+            sum_vx += vx
+            for nb in adj[cur]:
+                if canon_part[nb] == 1 and canon_pos[nb][2] < crotch_z and not vis_l[nb]:
+                    vis_l[nb] = True
+                    q.append(nb)
+        if c_min_z < min_z + 0.12 * body_h and len(comp) >= max(4, int(0.005 * m)):
+            leg_comps.append((comp, min_vx, max_vx, sum_vx / len(comp)))
+
+    sep_l = any(mv > 0.0 and min_vx > -0.04 * w for _c, min_vx, _mx, mv in leg_comps)
+    sep_r = any(mv < 0.0 and max_vx < +0.04 * w for _c, _mn, max_vx, mv in leg_comps)
+    sep_legs = sep_l and sep_r
+    if sep_legs:
+        for comp, min_vx, max_vx, mv in leg_comps:
+            if mv > 0.0 and min_vx > -0.04 * w:
+                for k in comp:
+                    canon_leg[k] = 1
+            elif mv < 0.0 and max_vx < +0.04 * w:
+                for k in comp:
+                    canon_leg[k] = 2
+
+    # 5. Adaptive anatomical bone landmarks measured directly from the classified limbs
+    leg_vxs = sorted(
+        abs(canon_pos[u][0] - cx)
+        for u in range(m)
+        if canon_part[u] == 1 and (min_z + 0.10 * body_h) <= canon_pos[u][2] <= (min_z + 0.38 * body_h)
+    )
+    leg_x = (
+        max(w * 0.09, min(w * 0.24, leg_vxs[len(leg_vxs) // 2]))
+        if len(leg_vxs) >= 8
+        else w * 0.13
+    )
+
+    arm_pts = [(abs(canon_pos[u][0] - cx), canon_pos[u][2]) for u in range(m) if canon_part[u] in (2, 3)]
+    if len(arm_pts) >= 6:
+        arm_zs = sorted(z for _ax, z in arm_pts)
+        arm_xs = sorted(ax for ax, _z in arm_pts)
+        hand_z = max(
+            min_z + 0.26 * body_h,
+            min(min_z + 0.54 * body_h, arm_zs[max(0, int(0.04 * len(arm_zs)))]),
+        )
+        hand_x = max(
+            w * 0.34,
+            min(w * 0.49, arm_xs[min(len(arm_xs) - 1, int(0.92 * len(arm_xs)))]),
+        )
+    else:
+        hand_z = min_z + 0.36 * body_h
+        hand_x = w * 0.46
+
+    hip_z = min_z + body_h * 0.48
+    knee_z = min_z + body_h * 0.26
+    neck_z = min_z + body_h * 0.79
+    shoulder_z = min_z + body_h * 0.74
+    shoulder_x = max(leg_x * 1.15, w * 0.19)
+    elbow_x = 0.5 * (shoulder_x + hand_x)
+    elbow_z = 0.5 * (shoulder_z + hand_z) + 0.02 * body_h
+
+    bones_spec = [
+        ("Root", (cx, cy, hip_z), (cx, cy, neck_z), None),
+        ("Pelvis", (cx, cy, hip_z), (cx, cy, min_z + body_h * 0.34), "Root"),
+        ("Head", (cx, cy, neck_z), (cx, cy, max_z), "Root"),
+        ("Thigh_L", (cx + leg_x, cy, hip_z), (cx + leg_x, cy, knee_z), "Root"),
+        ("Shin_L", (cx + leg_x, cy, knee_z), (cx + leg_x, cy, min_z), "Thigh_L"),
+        ("Thigh_R", (cx - leg_x, cy, hip_z), (cx - leg_x, cy, knee_z), "Root"),
+        ("Shin_R", (cx - leg_x, cy, knee_z), (cx - leg_x, cy, min_z), "Thigh_R"),
+        ("UpperArm_L", (cx + shoulder_x, cy, shoulder_z), (cx + elbow_x, cy, elbow_z), "Root"),
+        ("Forearm_L", (cx + elbow_x, cy, elbow_z), (cx + hand_x, cy, hand_z), "UpperArm_L"),
+        ("UpperArm_R", (cx - shoulder_x, cy, shoulder_z), (cx - elbow_x, cy, elbow_z), "Root"),
+        ("Forearm_R", (cx - elbow_x, cy, elbow_z), (cx - hand_x, cy, hand_z), "UpperArm_R"),
+    ]
+
+    return {
+        "body_h": body_h,
+        "armpit_z": armpit_z,
+        "hip_z": hip_z,
+        "knee_z": knee_z,
+        "neck_z": neck_z,
+        "shoulder_z": shoulder_z,
+        "leg_x": leg_x,
+        "shoulder_x": shoulder_x,
+        "sep_legs": sep_legs,
+        "has_arm_islands": any(p in (2, 3) for p in canon_part),
+        "canon_pos": canon_pos,
+        "v_to_canon": v_to_canon,
+        "adj": adj,
+        "canon_part": canon_part,
+        "canon_leg": canon_leg,
+        "bad_tri_indices": bad_tri_indices,
+        "bones_spec": bones_spec,
+    }
+
+
+def compute_smooth_skin_weights(topo, b, smoothing_passes: int = 8, top_k: int = 3):
+    """Computes C1-continuous capsule skinning weights with topological limb isolation and
+    welded-edge Laplacian smoothing (fast vectorized NumPy inside Blender; stdlib fallback for tests).
+    """
+    canon_pos = topo["canon_pos"]
+    v_to_canon = topo["v_to_canon"]
+    adj = topo["adj"]
+    canon_part = topo["canon_part"]
+    canon_leg = topo["canon_leg"]
+    bones_spec = topo["bones_spec"]
+
+    m = len(canon_pos)
+    num_bones = len(bones_spec)
     cx = b["center_x"]
     min_z = b["min_z"]
-    h = b["height"]
-    w = b["wingspan"]
-    leg_x = w * 0.11
-    shoulder_x = w * 0.18
+    w = max(1e-4, b["wingspan"])
+    body_h = topo["body_h"]
+    armpit_z = topo["armpit_z"]
+    hip_z = topo["hip_z"]
+    knee_z = topo["knee_z"]
+    neck_z = topo["neck_z"]
+    shoulder_z = topo["shoulder_z"]
+    leg_x = topo["leg_x"]
+    shoulder_x = topo["shoulder_x"]
+    sep_legs = topo["sep_legs"]
+    has_arm_islands = topo["has_arm_islands"]
 
-    vx = verts_w[:, 0] - cx
-    vz = verts_w[:, 2]
+    sigma = max(1e-4, body_h * 0.055)
+    sigma2 = sigma * sigma
+    ramp = max(1e-4, body_h * 0.06)
 
-    for b_idx, bone in enumerate(bones):
-        head = np.array(arm_mat @ bone.head_local, dtype=np.float64)
-        tail = np.array(arm_mat @ bone.tail_local, dtype=np.float64)
-        ab = tail - head
-        ab_len_sq = np.dot(ab, ab)
+    if np is not None:
+        cp = np.asarray(canon_pos, dtype=np.float64)
+        part_arr = np.asarray(canon_part, dtype=np.int32)
+        leg_arr = np.asarray(canon_leg, dtype=np.int32)
+        vx = cp[:, 0] - cx
+        avx = np.abs(vx)
+        pz = cp[:, 2]
 
-        if ab_len_sq < 1e-8:
-            diff = verts_w - head
+        canon_W = np.zeros((m, num_bones), dtype=np.float64)
+        for bi, (bname, hd_t, tl_t, _parent) in enumerate(bones_spec):
+            hd = np.asarray(hd_t, dtype=np.float64)
+            tl = np.asarray(tl_t, dtype=np.float64)
+            ab = tl - hd
+            ab_len_sq = float(np.dot(ab, ab))
+            if ab_len_sq < 1e-8:
+                diff = cp - hd[None, :]
+            else:
+                t = np.clip(((cp - hd[None, :]) @ ab) / ab_len_sq, 0.0, 1.0)
+                diff = cp - (hd[None, :] + t[:, None] * ab[None, :])
+            d2 = np.sum(diff * diff, axis=1)
+
+            allowed = np.ones(m, dtype=bool)
+            if bname not in ("UpperArm_L", "Forearm_L"):
+                allowed &= part_arr != 2
+            if bname not in ("UpperArm_R", "Forearm_R"):
+                allowed &= part_arr != 3
+            if "Forearm" in bname or bname == "Head":
+                allowed &= part_arr != 1
+            elif "UpperArm" in bname:
+                allowed &= ~((part_arr == 1) & (pz < min_z + 0.56 * body_h))
+
+            if bname not in ("Thigh_L", "Shin_L", "Pelvis", "Root"):
+                allowed &= leg_arr != 1
+            if bname not in ("Thigh_R", "Shin_R", "Pelvis", "Root"):
+                allowed &= leg_arr != 2
+            if bname in ("Pelvis", "Root"):
+                allowed &= ~(((leg_arr == 1) | (leg_arr == 2)) & (pz < min_z + 0.32 * body_h))
+
+            if bname.endswith("_L"):
+                allowed &= vx >= -0.02 * w
+            elif bname.endswith("_R"):
+                allowed &= vx <= +0.02 * w
+
+            pen = np.zeros(m, dtype=np.float64)
+            if bname.endswith("_L"):
+                pen += (np.maximum(0.0, (leg_x * 0.20) - vx) / ramp) ** 2
+            elif bname.endswith("_R"):
+                pen += (np.maximum(0.0, vx - (-leg_x * 0.20)) / ramp) ** 2
+
+            if bname == "Head":
+                pen += (np.maximum(0.0, (neck_z - 0.02 * body_h) - pz) / ramp) ** 2
+                pen += np.where(
+                    pz < neck_z + 0.06 * body_h,
+                    (np.maximum(0.0, avx - shoulder_x * 0.85) / ramp) ** 2,
+                    0.0,
+                )
+            elif "UpperArm" in bname:
+                pen += (np.maximum(0.0, shoulder_x * 0.82 - avx) / ramp) ** 2
+                pen += (np.maximum(0.0, (min_z + 0.58 * body_h) - pz) / ramp) ** 2
+                pen += (np.maximum(0.0, pz - (neck_z + 0.04 * body_h)) / ramp) ** 2
+                pen += np.where(
+                    part_arr == 1,
+                    (np.maximum(0.0, armpit_z - pz) / (ramp * 0.75)) ** 2,
+                    0.0,
+                )
+            elif "Forearm" in bname:
+                pen += (np.maximum(0.0, shoulder_x * 1.05 - avx) / ramp) ** 2
+                pen += (np.maximum(0.0, pz - (shoulder_z - 0.02 * body_h)) / ramp) ** 2
+                if not has_arm_islands:
+                    pen += (np.maximum(0.0, (min_z + 0.32 * body_h) - pz) / ramp) ** 2
+            elif "Thigh" in bname:
+                pen += (np.maximum(0.0, pz - (hip_z + 0.04 * body_h)) / ramp) ** 2
+                if not sep_legs:
+                    pen += np.where(
+                        (leg_arr == 0) & (pz > min_z + 0.18 * body_h),
+                        (np.maximum(0.0, leg_x * 0.45 - avx) / ramp) ** 2,
+                        0.0,
+                    )
+            elif "Shin" in bname:
+                pen += (np.maximum(0.0, pz - (knee_z + 0.06 * body_h)) / ramp) ** 2
+            elif bname == "Pelvis":
+                pen += (np.maximum(0.0, (min_z + 0.36 * body_h) - pz) / ramp) ** 2
+                pen += (np.maximum(0.0, pz - (hip_z + 0.08 * body_h)) / ramp) ** 2
+                pen += (np.maximum(0.0, avx - leg_x * 1.35) / (ramp * 1.5)) ** 2
+            elif bname == "Root":
+                pen += (np.maximum(0.0, (hip_z - 0.04 * body_h) - pz) / ramp) ** 2
+                pen += (np.maximum(0.0, pz - (neck_z + 0.03 * body_h)) / ramp) ** 2
+                pen += np.where(
+                    pz > armpit_z,
+                    (np.maximum(0.0, avx - shoulder_x * 1.15) / (ramp * 1.5)) ** 2,
+                    0.0,
+                )
+
+            eff_d2 = d2 + pen * sigma2 * 2.5
+            canon_W[:, bi] = np.where(allowed, 1.0 / (((eff_d2 / sigma2) ** 2) + 1e-6), 0.0)
+
+        row_sums = canon_W.sum(axis=1, keepdims=True)
+        zero_rows = (row_sums[:, 0] <= 0.0)
+        if np.any(zero_rows):
+            canon_W[zero_rows, 0] = 1.0
+            row_sums = canon_W.sum(axis=1, keepdims=True)
+        canon_W /= row_sums
+
+        # Deduplicated undirected welded edges for vectorized Laplacian smoothing
+        eu_list = []
+        ev_list = []
+        deg = np.zeros(m, dtype=np.float64)
+        for u, nbs in enumerate(adj):
+            deg[u] = float(len(nbs))
+            for v in nbs:
+                if u < v:
+                    eu_list.append(u)
+                    ev_list.append(v)
+        eu = np.asarray(eu_list, dtype=np.int32)
+        ev = np.asarray(ev_list, dtype=np.int32)
+        active = (deg > 0.0) & (part_arr != -1)
+        inv_deg = np.where(active, 0.5 / np.maximum(deg, 1.0), 0.0)[:, None]
+
+        for _ in range(smoothing_passes):
+            nb_sum = np.zeros_like(canon_W)
+            if eu.size > 0:
+                np.add.at(nb_sum, eu, canon_W[ev])
+                np.add.at(nb_sum, ev, canon_W[eu])
+            canon_W = np.where(active[:, None], 0.5 * canon_W + nb_sum * inv_deg, canon_W)
+
+        k_keep = min(top_k, num_bones)
+        part_idx = np.argpartition(canon_W, -k_keep, axis=1)[:, -k_keep:]
+        filtered = np.zeros_like(canon_W)
+        r_idx = np.arange(m)[:, None]
+        filtered[r_idx, part_idx] = canon_W[r_idx, part_idx]
+        f_sums = filtered.sum(axis=1, keepdims=True)
+        f_sums[f_sums <= 0.0] = 1.0
+        canon_norm = filtered / f_sums
+        return canon_norm[np.asarray(v_to_canon, dtype=np.int32)]
+
+    # Pure-Python stdlib fallback (identical math for standalone test runners without numpy)
+    canon_W_py = [[0.0] * num_bones for _ in range(m)]
+    for u in range(m):
+        px, py, pz = canon_pos[u]
+        vx = px - cx
+        avx = abs(vx)
+        part = canon_part[u]
+        leg_tag = canon_leg[u]
+
+        for bi, (bname, hd, tl, _parent) in enumerate(bones_spec):
+            if part == 2 and bname not in ("UpperArm_L", "Forearm_L"):
+                continue
+            if part == 3 and bname not in ("UpperArm_R", "Forearm_R"):
+                continue
+            if part == 1:
+                if "Forearm" in bname or bname == "Head":
+                    continue
+                if "UpperArm" in bname and pz < min_z + 0.56 * body_h:
+                    continue
+            if leg_tag == 1 and bname not in ("Thigh_L", "Shin_L", "Pelvis", "Root"):
+                continue
+            if leg_tag == 2 and bname not in ("Thigh_R", "Shin_R", "Pelvis", "Root"):
+                continue
+            if leg_tag in (1, 2) and pz < min_z + 0.32 * body_h and bname in ("Pelvis", "Root"):
+                continue
+            if bname.endswith("_L") and vx < -0.02 * w:
+                continue
+            if bname.endswith("_R") and vx > +0.02 * w:
+                continue
+
+            ab0, ab1, ab2 = tl[0] - hd[0], tl[1] - hd[1], tl[2] - hd[2]
+            ab_len_sq = ab0 * ab0 + ab1 * ab1 + ab2 * ab2
+            if ab_len_sq < 1e-8:
+                dx, dy, dz = px - hd[0], py - hd[1], pz - hd[2]
+            else:
+                t = max(0.0, min(1.0, ((px - hd[0]) * ab0 + (py - hd[1]) * ab1 + (pz - hd[2]) * ab2) / ab_len_sq))
+                dx = px - (hd[0] + t * ab0)
+                dy = py - (hd[1] + t * ab1)
+                dz = pz - (hd[2] + t * ab2)
+            d2 = dx * dx + dy * dy + dz * dz
+
+            pen = 0.0
+            if bname.endswith("_L"):
+                pen += (_smooth_pos((leg_x * 0.20) - vx) / ramp) ** 2
+            elif bname.endswith("_R"):
+                pen += (_smooth_pos(vx - (-leg_x * 0.20)) / ramp) ** 2
+
+            if bname == "Head":
+                pen += (_smooth_pos((neck_z - 0.02 * body_h) - pz) / ramp) ** 2
+                if pz < neck_z + 0.06 * body_h:
+                    pen += (_smooth_pos(avx - shoulder_x * 0.85) / ramp) ** 2
+            elif "UpperArm" in bname:
+                pen += (_smooth_pos(shoulder_x * 0.82 - avx) / ramp) ** 2
+                pen += (_smooth_pos((min_z + 0.58 * body_h) - pz) / ramp) ** 2
+                pen += (_smooth_pos(pz - (neck_z + 0.04 * body_h)) / ramp) ** 2
+                if part == 1:
+                    pen += (_smooth_pos(armpit_z - pz) / (ramp * 0.75)) ** 2
+            elif "Forearm" in bname:
+                pen += (_smooth_pos(shoulder_x * 1.05 - avx) / ramp) ** 2
+                pen += (_smooth_pos(pz - (shoulder_z - 0.02 * body_h)) / ramp) ** 2
+                if not has_arm_islands:
+                    pen += (_smooth_pos((min_z + 0.32 * body_h) - pz) / ramp) ** 2
+            elif "Thigh" in bname:
+                pen += (_smooth_pos(pz - (hip_z + 0.04 * body_h)) / ramp) ** 2
+                if leg_tag == 0 and not sep_legs and pz > min_z + 0.18 * body_h:
+                    pen += (_smooth_pos(leg_x * 0.45 - avx) / ramp) ** 2
+            elif "Shin" in bname:
+                pen += (_smooth_pos(pz - (knee_z + 0.06 * body_h)) / ramp) ** 2
+            elif bname == "Pelvis":
+                pen += (_smooth_pos((min_z + 0.36 * body_h) - pz) / ramp) ** 2
+                pen += (_smooth_pos(pz - (hip_z + 0.08 * body_h)) / ramp) ** 2
+                pen += (_smooth_pos(avx - leg_x * 1.35) / (ramp * 1.5)) ** 2
+            elif bname == "Root":
+                pen += (_smooth_pos((hip_z - 0.04 * body_h) - pz) / ramp) ** 2
+                pen += (_smooth_pos(pz - (neck_z + 0.03 * body_h)) / ramp) ** 2
+                if pz > armpit_z:
+                    pen += (_smooth_pos(avx - shoulder_x * 1.15) / (ramp * 1.5)) ** 2
+
+            eff_d2 = d2 + pen * sigma2 * 2.5
+            canon_W_py[u][bi] = 1.0 / (((eff_d2 / sigma2) ** 2) + 1e-6)
+
+        rs = sum(canon_W_py[u])
+        if rs > 0.0:
+            inv_s = 1.0 / rs
+            for bi in range(num_bones):
+                canon_W_py[u][bi] *= inv_s
         else:
-            t = np.clip(np.dot(verts_w - head, ab) / ab_len_sq, 0.0, 1.0)
-            closest = head[None, :] + t[:, None] * ab[None, :]
-            diff = verts_w - closest
+            canon_W_py[u][0] = 1.0
 
-        d2 = np.sum(diff * diff, axis=1)
-        bname = bone.name
+    for _ in range(smoothing_passes):
+        next_W = [row[:] for row in canon_W_py]
+        for u in range(m):
+            nbs = adj[u]
+            if not nbs or canon_part[u] == -1:
+                continue
+            inv_d = 0.5 / len(nbs)
+            wu = canon_W_py[u]
+            nw = [0.5 * wu[bi] for bi in range(num_bones)]
+            for v in nbs:
+                wv = canon_W_py[v]
+                for bi in range(num_bones):
+                    nw[bi] += inv_d * wv[bi]
+            next_W[u] = nw
+        canon_W_py = next_W
 
-        if bname.endswith("_L"):
-            d2 = np.where(vx < leg_x * 0.25, d2 + 10.0, d2)
-        elif bname.endswith("_R"):
-            d2 = np.where(vx > -leg_x * 0.25, d2 + 10.0, d2)
+    canon_filtered = []
+    for u in range(m):
+        ranked = sorted(((canon_W_py[u][bi], bi) for bi in range(num_bones)), reverse=True)[:top_k]
+        s = sum(wt for wt, _ in ranked) or 1.0
+        row = [0.0] * num_bones
+        for wt, bi in ranked:
+            row[bi] = wt / s
+        canon_filtered.append(row)
 
-        if "Thigh" in bname or "Shin" in bname:
-            in_cloth_strip = (np.abs(vx) < leg_x * 0.55) & (vz > min_z + h * 0.16)
-            in_hand_zone = (np.abs(vx) > w * 0.25) & (vz > min_z + h * 0.24)
-            d2 = np.where(in_cloth_strip | in_hand_zone, d2 + 6.0, d2)
+    return [canon_filtered[c] for c in v_to_canon]
 
-        if bname in ("Pelvis", "Root"):
-            in_arm_or_boot = ((np.abs(vx) > w * 0.22) & (vz > min_z + h * 0.24)) | (
-                vz < min_z + h * 0.16
-            )
-            d2 = np.where(in_arm_or_boot, d2 + 6.0, d2)
 
-        if "UpperArm" in bname:
-            in_excluded = (
-                ((np.abs(vx) < shoulder_x * 0.90) & (vz > min_z + h * 0.50))
-                | (vz > min_z + h * 0.75)
-                | (vz < min_z + h * 0.45)
-            )
-            d2 = np.where(in_excluded, d2 + 6.0, d2)
-        elif "Forearm" in bname:
-            in_excluded = (
-                (np.abs(vx) < w * 0.21)
-                | (vz > min_z + h * 0.62)
-                | (vz < min_z + h * 0.24)
-            )
-            d2 = np.where(in_excluded, d2 + 6.0, d2)
+def compute_humanoid_rig_and_weights(verts_w, tris, b):
+    """Standalone entry point returning `(bones_spec, clean_tris, weights_per_vert, bad_tri_indices)`."""
+    topo = analyze_humanoid_topology(verts_w, tris, b)
+    bad_set = set(topo["bad_tri_indices"])
+    clean_tris = [t for idx, t in enumerate(tris) if idx not in bad_set]
+    weights = compute_smooth_skin_weights(topo, b)
+    return topo["bones_spec"], clean_tris, weights, topo["bad_tri_indices"]
 
-        if bname == "Head":
-            d2 = np.where(vz < min_z + h * 0.75, d2 + 6.0, d2)
 
-        dist_sq_matrix[:, b_idx] = d2
+def _extract_blender_world_verts_and_tris(char_obj):
+    mesh = char_obj.data
+    mesh.calc_loop_triangles()
+    num_verts = len(mesh.vertices)
+    verts_local = np.empty((num_verts, 3), dtype=np.float64)
+    mesh.vertices.foreach_get("co", verts_local.ravel())
+    mat_world = np.array(char_obj.matrix_world, dtype=np.float64)
+    verts_w = ((verts_local @ mat_world[:3, :3].T) + mat_world[:3, 3]).tolist()
 
-    sigma = max(1e-4, falloff_scale)
-    raw_weights = 1.0 / ((dist_sq_matrix / (sigma**2)) ** 2 + 1e-6)
+    num_tris = len(mesh.loop_triangles)
+    tri_verts = np.empty((num_tris, 3), dtype=np.int32)
+    tri_polys = np.empty(num_tris, dtype=np.int32)
+    mesh.loop_triangles.foreach_get("vertices", tri_verts.ravel())
+    mesh.loop_triangles.foreach_get("polygon_index", tri_polys)
+    return verts_w, tri_verts.tolist(), tri_polys.tolist()
 
-    top_k = 2
-    partition_idx = np.argpartition(raw_weights, -top_k, axis=1)[:, -top_k:]
-    filtered_weights = np.zeros_like(raw_weights)
-    rows = np.arange(num_verts)[:, None]
-    filtered_weights[rows, partition_idx] = raw_weights[rows, partition_idx]
 
-    row_sums = filtered_weights.sum(axis=1, keepdims=True)
-    row_sums[row_sums == 0] = 1.0
-    norm_weights = filtered_weights / row_sums
-
-    for b_idx, name in enumerate(bone_names):
-        vg = vgroups[name]
-        w_col = norm_weights[:, b_idx]
-        nonzero_indices = np.where(w_col > 1e-3)[0]
-        for v_idx in nonzero_indices:
-            vg.add([int(v_idx)], float(w_col[v_idx]), "REPLACE")
+def _refresh_bounds_from_verts(verts_w, b):
+    xs = [v[0] for v in verts_w]
+    ys = [v[1] for v in verts_w]
+    zs = [v[2] for v in verts_w]
+    b["min_x"], b["max_x"] = min(xs), max(xs)
+    b["min_y"], b["max_y"] = min(ys), max(ys)
+    b["min_z"], b["max_z"] = min(zs), max(zs)
+    b["height"] = max(1e-4, b["max_z"] - b["min_z"])
+    b["wingspan"] = max(1e-4, b["max_x"] - b["min_x"])
+    b["center_x"] = 0.5 * (b["min_x"] + b["max_x"])
+    b["center_y"] = 0.5 * (b["min_y"] + b["max_y"])
+    b["center_z"] = 0.5 * (b["min_z"] + b["max_z"])
 
 
 def build_rig_and_bind(scene, char_obj, b):
+    verts_w, tris, tri_polys = _extract_blender_world_verts_and_tris(char_obj)
+    topo = analyze_humanoid_topology(verts_w, tris, b)
+
+    # Remove tiny disconnected Stage-2 floater crumbs and any accidental hand-to-leg contact bridges
+    if bmesh is not None and topo["bad_tri_indices"]:
+        mesh = char_obj.data
+        bad_poly_set = {tri_polys[ti] for ti in topo["bad_tri_indices"]}
+        if 0 < len(bad_poly_set) < int(0.25 * max(1, len(mesh.polygons))):
+            bm = bmesh.new()
+            bm.from_mesh(mesh)
+            bm.faces.ensure_lookup_table()
+            to_del = [bm.faces[pi] for pi in bad_poly_set if 0 <= pi < len(bm.faces)]
+            if to_del:
+                bmesh.ops.delete(bm, geom=to_del, context="FACES")
+                bm.to_mesh(mesh)
+                mesh.update()
+                bpy.context.view_layer.update()
+                verts_w, tris, _ = _extract_blender_world_verts_and_tris(char_obj)
+                if verts_w and tris:
+                    _refresh_bounds_from_verts(verts_w, b)
+                    topo = analyze_humanoid_topology(verts_w, tris, b)
+            bm.free()
+
+    bones_spec = topo["bones_spec"]
+    norm_weights = compute_smooth_skin_weights(topo, b)
+
     armature_data = bpy.data.armatures.new("CharArmature")
     armature_obj = bpy.data.objects.new("CharArmature", armature_data)
     scene.collection.objects.link(armature_obj)
@@ -388,52 +982,14 @@ def build_rig_and_bind(scene, char_obj, b):
 
     bpy.ops.object.mode_set(mode="EDIT")
     edit_bones = armature_data.edit_bones
-
-    root = edit_bones.new("Root")
-    root.head = (b["center_x"], b["center_y"], b["min_z"] + b["height"] * 0.48)
-    root.tail = (b["center_x"], b["center_y"], b["min_z"] + b["height"] * 0.75)
-
-    pelvis = edit_bones.new("Pelvis")
-    pelvis.head = (b["center_x"], b["center_y"], b["min_z"] + b["height"] * 0.48)
-    pelvis.tail = (b["center_x"], b["center_y"], b["min_z"] + b["height"] * 0.20)
-    pelvis.parent = root
-
-    head = edit_bones.new("Head")
-    head.head = root.tail
-    head.tail = (b["center_x"], b["center_y"], b["max_z"])
-    head.parent = root
-
-    leg_x = b["wingspan"] * 0.11
-    for suffix, sign in [("L", 1.0), ("R", -1.0)]:
-        hx = b["center_x"] + (sign * leg_x)
-        thigh = edit_bones.new(f"Thigh_{suffix}")
-        thigh.head = (hx, b["center_y"], b["min_z"] + b["height"] * 0.48)
-        thigh.tail = (hx, b["center_y"], b["min_z"] + b["height"] * 0.26)
-        thigh.parent = root
-
-        shin = edit_bones.new(f"Shin_{suffix}")
-        shin.head = thigh.tail
-        shin.tail = (hx, b["center_y"], b["min_z"])
-        shin.parent = thigh
-
-    shoulder_x = b["wingspan"] * 0.18
-    elbow_x = b["wingspan"] * 0.30
-    hand_x = b["wingspan"] * 0.48
-
-    shoulder_z = b["min_z"] + b["height"] * 0.72
-    elbow_z = b["min_z"] + b["height"] * 0.585
-    hand_z = b["min_z"] + b["height"] * 0.28
-
-    for suffix, sign in [("L", 1.0), ("R", -1.0)]:
-        u_arm = edit_bones.new(f"UpperArm_{suffix}")
-        u_arm.head = (b["center_x"] + (sign * shoulder_x), b["center_y"], shoulder_z)
-        u_arm.tail = (b["center_x"] + (sign * elbow_x), b["center_y"], elbow_z)
-        u_arm.parent = root
-
-        f_arm = edit_bones.new(f"Forearm_{suffix}")
-        f_arm.head = u_arm.tail
-        f_arm.tail = (b["center_x"] + (sign * hand_x), b["center_y"], hand_z)
-        f_arm.parent = u_arm
+    created_bones = {}
+    for bname, hd, tl, parent_name in bones_spec:
+        eb = edit_bones.new(bname)
+        eb.head = hd
+        eb.tail = tl
+        if parent_name is not None:
+            eb.parent = created_bones[parent_name]
+        created_bones[bname] = eb
 
     bpy.ops.armature.select_all(action="SELECT")
     bpy.ops.armature.calculate_roll(type="GLOBAL_POS_Y")
@@ -445,12 +1001,18 @@ def build_rig_and_bind(scene, char_obj, b):
     arm_mod.object = armature_obj
     arm_mod.use_deform_preserve_volume = True
 
-    assign_robust_distance_weights(
-        char_obj,
-        armature_obj,
-        b,
-        falloff_scale=b["height"] * 0.055,
-    )
+    mesh = char_obj.data
+    char_obj.vertex_groups.clear()
+    bone_names = [bname for bname, _hd, _tl, _p in bones_spec]
+    vgroups = {name: char_obj.vertex_groups.new(name=name) for name in bone_names}
+
+    for b_idx, name in enumerate(bone_names):
+        vg = vgroups[name]
+        w_col = norm_weights[:, b_idx]
+        nonzero_indices = np.where(w_col > 1e-3)[0]
+        for v_idx in nonzero_indices:
+            vg.add([int(v_idx)], float(w_col[v_idx]), "REPLACE")
+
     return armature_obj
 
 

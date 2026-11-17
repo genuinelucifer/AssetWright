@@ -203,7 +203,7 @@ Required JSON schema:
     {
       \"name\": \"Asset Display Name\",
       \"kind\": \"humanoid | quadruped | flyer | slime | prop_spin | prop_states | icon | tileset | parallax | vfx_slash | vfx_explosion | ui_nine_slice\",
-      \"prompt\": \"Detailed visual description following rigging/silhouette rules (humanoids must have empty open hands and no wide capes)\"
+      \"prompt\": \"Detailed visual description following rigging/silhouette rules (humanoids must have empty open hands, no wide capes, and sleek form-fitting legs without protruding thigh holsters, side pouches, scabbards, tassets, or knee spikes)\"
     }
   ]
 }";
@@ -316,7 +316,7 @@ pub fn generate_offline_pack_plan(req: &GamePitchRequest) -> AssetPackPlan {
     let (hero_desc, enemy_desc, enemy_kind, tile_desc, bg_desc, prop_desc, icon_desc) =
         if lower.contains("cyber") || lower.contains("neon") || lower.contains("sci-fi") || lower.contains("robo") {
             (
-                format!("agile cyberpunk courier protagonist inspired by '{pitch}', matte carbon-white modular armor, glowing cyan visor, articulated joints, empty open hands"),
+                format!("agile cyberpunk courier protagonist inspired by '{pitch}', matte carbon-white modular chest armor, glowing cyan visor, streamlined form-fitting leg plating without holsters, articulated joints, empty open hands"),
                 format!("autonomous hovering neon security drone enemy for '{pitch}', twin thrusters, crimson scanner lens"),
                 AssetKind::CreatureMonster(CreatureArchetype::WingedFlyer),
                 format!("wet rain-slicked cybernetic alloy grating and neon trim platform tileset for '{pitch}'"),

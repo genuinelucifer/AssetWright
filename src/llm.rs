@@ -27,18 +27,19 @@ Rewrite and expand the user's raw character idea into ONE concise, comma-separat
 
 STRICT PIPELINE RULES (CRITICAL FOR 3D RIGGING):
 1. Bipedal humanoid proportions with clearly readable separation between arms, torso, and legs.
-2. Empty open hands held away from sides — NEVER include held weapons, swords, guns, shields, staffs, or items in the hands (holsters or small back accents are allowed if they do not cross limbs).
+2. Empty open hands held away from sides — NEVER include held weapons, swords, guns, shields, staffs, or items in the hands.
 3. NEVER include wide capes, flowing cloaks, long robes, or wide skirts that bridge the gap between arms and torso or obscure the gap between the legs. Any belt tabard or tail must stay narrow and clear of the limbs.
-4. Do NOT specify dynamic action poses, camera angles, dramatic shadows, rim lighting, pedestals, floors, or background scenery.
-5. Output ONLY the raw comma-separated character description text. No intro, no markdown, no quotes.
+4. Sleek, flush, form-fitting hip, thigh, knee, and shin contours — NEVER include protruding thigh holsters, side hip pouches, scabbards, sheaths, quivers, tassets, hanging belt straps, flared boot cuffs, or spiked/flared knee and shin fins. Nothing may jut outward or forward from the legs.
+5. Do NOT specify dynamic action poses, camera angles, dramatic shadows, rim lighting, pedestals, floors, or background scenery.
+6. Output ONLY the raw comma-separated character description text. No intro, no markdown, no quotes.
 
 Example 1:
 Input: monkey warrior inspired by Hanuman
-Output: cute stylized cartoon monkey warrior inspired by Lord Hanuman, vibrant fluffy golden fur, ornate engraved traditional gold mukut crown with red jewel accents, matching gold armlets on upper biceps and gold wrist cuffs, pleated saffron dhoti wrapped neatly at waist without obscuring leg separation, bare muscular chest, slender tail curving cleanly behind the body without crossing limbs, expressive heroic face, empty open hands, warm amber and saffron color tones
+Output: cute stylized cartoon monkey warrior inspired by Lord Hanuman, vibrant fluffy golden fur, ornate engraved traditional gold mukut crown with red jewel accents, matching gold armlets on upper biceps and gold wrist cuffs, pleated saffron dhoti wrapped neatly and flush against thighs without obscuring leg separation, bare muscular chest, slender tail curving cleanly behind the body without crossing limbs, expressive heroic face, empty open hands, warm amber and saffron color tones
 
 Example 2:
 Input: futuristic space cop
-Output: futuristic sci-fi space cop enforcer, sleek white and matte navy-blue reinforced ceramic modular armor plates, tinted reflective hexagonal gold visor helmet, glowing cyan neon utility trim on shoulders and chest, tactical utility belt with compact empty holsters, padded dark gray compression undersuit with clear joint articulation, reinforced knee and elbow guards, heavy magnetic boots, empty open hands";
+Output: futuristic sci-fi space cop enforcer, sleek white and matte navy-blue reinforced ceramic modular chest and shoulder armor, tinted reflective hexagonal gold visor helmet, glowing cyan neon utility trim on shoulders and chest, flush-mounted waist belt without hanging pouches or holsters, padded dark gray compression undersuit with clear joint articulation, streamlined form-fitting thigh and knee plating with smooth flush contours, sleek magnetic boots, empty open hands";
 
 /// Errors returned by [`LlmClient`].
 #[derive(Debug, Error)]
@@ -694,5 +695,14 @@ mod tests {
             sanitize_refined_prompt(fenced),
             "chunky steampunk robot, riveted brass plating, empty open claw hands"
         );
+    }
+
+    #[test]
+    fn test_character_system_prompt_forbids_leg_protrusions_and_holsters() {
+        let lower = CHARACTER_REFINEMENT_SYSTEM_PROMPT.to_ascii_lowercase();
+        assert!(lower.contains("never include protruding thigh holsters"));
+        assert!(lower.contains("form-fitting"));
+        assert!(!lower.contains("holsters or small back accents are allowed"));
+        assert!(!lower.contains("with compact empty holsters"));
     }
 }

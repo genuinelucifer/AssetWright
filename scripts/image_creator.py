@@ -13,21 +13,24 @@ DEFAULT_GUIDANCE_SCALE = 4.0
 DEFAULT_SEED = 42
 DEFAULT_PADDING = 40
 
-# 1. Prefix: Strict A-pose, planar alignment, albedo unlit shading
+# 1. Prefix: Strict A-pose, planar alignment, streamlined flush leg contours, albedo unlit shading
 PREFIX_PROMPT = (
     "master 2D character reference sheet for 3D reconstruction and automated rigging, "
     "neutral symmetrical A-pose standing upright, arms angled down at exactly 45 degrees away from the torso, "
     "open relaxed hands with fingers spread and palms facing slightly inward, "
+    "wide unobstructed negative gap between hands and outer thighs, "
     "straight legs spaced shoulder-width apart with a wide clear negative gap between inner thighs, "
+    "sleek streamlined form-fitting hip, thigh, knee, and shin silhouettes with smooth flush surfaces, "
     "feet flat and pointing forward, chin level, zero head tilt, empty open hands without any held weapons or items, "
     "strict front orthographic eye-level camera view, zero perspective distortion, 0-degree pitch and yaw, perfectly centered full body, "
     "flat diffuse albedo texture illumination, unlit, no cast shadows, no ambient occlusion gradients, "
     "clean silhouette boundaries with high contrast against the backdrop, "
 )
 
-# 2. Suffix: Silhouette clarity and isolated solid background
+# 2. Suffix: Silhouette clarity, protrusion-free legs, and isolated solid background
 SUFFIX_PROMPT = (
     "clean 2D game asset concept art, readable bold silhouette, distinct separation between limbs and torso, "
+    "smooth flush leg contours free of protruding thigh holsters, side pouches, scabbards, tassets, or knee spikes, "
     "visible joint articulations at shoulders, elbows, wrists, hips, knees, and ankles, "
     "solid flat plain light gray #D3D3D3 background, seamless studio backdrop, no floor shadow, no pedestal"
 )

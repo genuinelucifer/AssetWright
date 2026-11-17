@@ -175,11 +175,12 @@ impl AssetKind {
         }
     }
 
-    /// Wraps a refined description for Stage 1 when `--no-pose-wrapper` is used on non-humanoids.
+    /// Wraps a refined description for Stage 1 when `--no-pose-wrapper` is used on non-humanoids,
+    /// and sanitizes protruding leg-attachment terms on animated `HumanoidCharacter` prompts.
     pub fn format_stage1_prompt(self, core_prompt: &str) -> String {
         let p = core_prompt.trim();
         match self {
-            Self::HumanoidCharacter => p.to_string(),
+            Self::HumanoidCharacter => sanitize_humanoid_leg_protrusions(p),
             Self::CreatureMonster(CreatureArchetype::Quadruped) => format!(
                 "clean 2D game creature reference for 3D reconstruction, {p}, standing neutral four-legged side-three-quarter view, clearly separated four legs, flat unlit diffuse albedo, solid #D3D3D3 studio background, no floor shadow"
             ),
@@ -228,6 +229,49 @@ Rewrite the user's visual effect idea into a concise comma-separated 2D game VFX
 You are a 2D game UI frame designer. Rewrite the user's UI element idea into ONE concise, comma-separated description (35 to 70 words) of a symmetrical rectangular UI panel/frame with distinct decorative corners and uniform straight edges suitable for 9-slice scaling. Output ONLY raw description text.",
         }
     }
+}
+
+/// Rewrites explicit leg/hip protrusion phrases (such as thigh holsters, leg pouches, side scabbards,
+/// tassets, or knee spikes) into sleek, form-fitting equivalents so Stage 1 humanoid concepts keep
+/// clean, streamlined leg silhouettes suitable for 3D reconstruction and skeletal animation.
+pub fn sanitize_humanoid_leg_protrusions(prompt: &str) -> String {
+    const REPLACEMENTS: &[(&str, &str)] = &[
+        ("dual thigh holsters", "sleek flush thigh plating"),
+        ("thigh holsters", "sleek flush thigh plating"),
+        ("thigh holster", "sleek flush thigh plating"),
+        ("leg holsters", "sleek flush leg plating"),
+        ("leg holster", "sleek flush leg plating"),
+        ("hip holsters", "flush waist trim"),
+        ("hip holster", "flush waist trim"),
+        ("empty holsters", "flush belt trim"),
+        ("empty holster", "flush belt trim"),
+        ("thigh pouches", "flush thigh panels"),
+        ("thigh pouch", "flush thigh panel"),
+        ("leg pouches", "flush leg panels"),
+        ("leg pouch", "flush leg panel"),
+        ("thigh scabbard", "flush thigh trim"),
+        ("leg scabbard", "flush leg trim"),
+        ("hip scabbard", "flush waist trim"),
+        ("thigh sheath", "flush thigh trim"),
+        ("leg sheath", "flush leg trim"),
+        ("knee spikes", "smooth flush knee pads"),
+        ("shin spikes", "smooth flush shin guards"),
+        ("leg spikes", "smooth flush leg guards"),
+        ("thigh tassets", "form-fitting hip trim"),
+        ("side tassets", "form-fitting hip trim"),
+    ];
+
+    let mut out = prompt.trim().to_string();
+    for &(needle, replacement) in REPLACEMENTS {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(idx) = lower.find(needle) else {
+                break;
+            };
+            out.replace_range(idx..idx + needle.len(), replacement);
+        }
+    }
+    out
 }
 
 /// Fast, deterministic offline heuristic classifier mapping a user prompt to the best [`AssetKind`].
@@ -473,5 +517,23 @@ mod tests {
             classify_prompt_heuristic("golden ornate 9-slice dialog box ui frame"),
             AssetKind::UiNineSlice
         );
+    }
+
+    #[test]
+    fn test_humanoid_stage1_prompt_sanitizes_leg_protrusions_and_preserves_clean_prompts() {
+        let clean = "nimble brass automaton hero, articulated joints, empty open hands";
+        assert_eq!(
+            AssetKind::HumanoidCharacter.format_stage1_prompt(clean),
+            clean
+        );
+
+        let noisy = "cyber sheriff with Dual Thigh Holsters, knee spikes, and leg pouches";
+        let sanitized = AssetKind::HumanoidCharacter.format_stage1_prompt(noisy);
+        let lower = sanitized.to_ascii_lowercase();
+        assert!(!lower.contains("holster"));
+        assert!(!lower.contains("knee spikes"));
+        assert!(!lower.contains("leg pouches"));
+        assert!(lower.contains("sleek flush thigh plating"));
+        assert!(lower.contains("smooth flush knee pads"));
     }
 }
