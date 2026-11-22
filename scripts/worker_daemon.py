@@ -48,6 +48,8 @@ from image_creator import (  # noqa: E402
 )
 from image_to_3d import (  # noqa: E402
     DEFAULT_HUNYUAN_MODEL,
+    load_hunyuan_shapegen_direct,
+    load_hunyuan_texgen_direct,
     postprocess_hunyuan_mesh,
     stabilize_texgen_pipelines_fp32_vae,
 )
@@ -253,8 +255,6 @@ class WarmModelState:
     def handle_image_to_3d(self, req: dict) -> dict:
         import torch  # noqa: F401
         from PIL import Image
-        from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
-        from hy3dgen.texgen import Hunyuan3DPaintPipeline
 
         input_path = Path(req["input"])
         if not input_path.is_file():
@@ -282,14 +282,10 @@ class WarmModelState:
                     flush=True,
                 )
 
-            print(f"[STAGE] Warm Daemon loading Hunyuan3D-2 ({model_id})...", flush=True)
+            print(f"[STAGE] Warm Daemon loading Hunyuan3D-2 ({model_id}) directly into VRAM...", flush=True)
             print('[PROGRESS] {"label":"Loading Hunyuan3D-2","percent":15.0}', flush=True)
-            with direct_vram_load_context():
-                shapegen = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(model_id)
-                trim_host_ram(empty_vram_cache=False)
-                texgen = Hunyuan3DPaintPipeline.from_pretrained(model_id)
-            stabilize_texgen_pipelines_fp32_vae(texgen)
-            trim_host_ram(empty_vram_cache=False)
+            shapegen = load_hunyuan_shapegen_direct(model_id)
+            texgen = load_hunyuan_texgen_direct(model_id)
             self.hunyuan_entry = (model_id, shapegen, texgen)
             print(
                 f"[INFO] Hunyuan3D-2 warm in VRAM (worker CPU RSS: {host_rss_mib():.0f} MiB, "

@@ -13,6 +13,9 @@ from memory_utils import (  # noqa: E402
     configure_direct_vram_env,
     configure_worker_oom_score,
     direct_vram_load_context,
+    drop_file_pagecache,
+    host_mem_available_gib,
+    host_rss_mib,
     trim_host_ram,
 )
 
@@ -20,6 +23,184 @@ configure_direct_vram_env()
 
 DEFAULT_HUNYUAN_MODEL = "tencent/Hunyuan3D-2"
 DEFAULT_MAX_FACES = 40000
+
+
+def load_hunyuan_shapegen_direct(model_id: str, subfolder: str = "hunyuan3d-dit-v2-0"):
+    """Loads `Hunyuan3DDiTFlowMatchingPipeline` directly into GPU VRAM in `float16` without
+    `from_single_file`'s default ~11 GB CPU RAM spike (3 GB CPU safetensors dict + 6.5 GB CPU fp32
+    module initialization before `.to('cuda', fp16)`).
+    """
+    import torch
+    import yaml
+    import safetensors.torch
+    from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
+    from hy3dgen.shapegen.pipelines import instantiate_from_config, smart_load_model
+
+    if not torch.cuda.is_available():
+        return Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(model_id, subfolder=subfolder)
+
+    trim_host_ram(empty_vram_cache=False)
+    try:
+        dtype = torch.float16
+        device = "cuda"
+        config_path, ckpt_path = smart_load_model(
+            model_id,
+            subfolder=subfolder,
+            use_safetensors=True,
+            variant="fp16",
+        )
+        ckpt_path = ckpt_path.replace(".ckpt", ".safetensors")
+        with open(config_path, "r", encoding="utf-8") as f:
+            config = yaml.safe_load(f)
+
+        # 1. Stream fp16 safetensors directly into GPU VRAM (0 MB CPU tensor dict)
+        raw_ckpt = safetensors.torch.load_file(ckpt_path, device="cuda:0")
+        drop_file_pagecache(ckpt_path)
+
+        ckpt = {}
+        for key in list(raw_ckpt.keys()):
+            val = raw_ckpt.pop(key).to(dtype=dtype)
+            sub_name, sub_key = key.split(".", 1)
+            ckpt.setdefault(sub_name, {})[sub_key] = val
+        del raw_ckpt
+
+        # 2. Instantiate DiT, ShapeVAE, and Conditioner directly on CUDA in fp16
+        prev_dtype = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(dtype)
+            with torch.device("cuda"):
+                model = instantiate_from_config(config["model"])
+                vae = instantiate_from_config(config["vae"])
+                conditioner = instantiate_from_config(config["conditioner"])
+        finally:
+            torch.set_default_dtype(prev_dtype)
+
+        model.load_state_dict(ckpt.pop("model"), assign=True)
+        vae.load_state_dict(ckpt.pop("vae"), strict=False, assign=True)
+        if "conditioner" in ckpt:
+            conditioner.load_state_dict(ckpt.pop("conditioner"), assign=True)
+        del ckpt
+
+        image_processor = instantiate_from_config(config["image_processor"])
+        scheduler = instantiate_from_config(config["scheduler"])
+
+        pipe = Hunyuan3DDiTFlowMatchingPipeline(
+            vae=vae,
+            model=model,
+            scheduler=scheduler,
+            conditioner=conditioner,
+            image_processor=image_processor,
+            device=device,
+            dtype=dtype,
+            from_pretrained_kwargs=dict(
+                model_path=model_id,
+                subfolder=subfolder,
+                use_safetensors=True,
+                variant="fp16",
+                dtype=dtype,
+                device=device,
+            ),
+        )
+        trim_host_ram(empty_vram_cache=True)
+        return pipe
+    except Exception as exc:
+        print(
+            f"[WARN] Direct VRAM Hunyuan shapegen loader fallback ({exc}); using standard loader.",
+            flush=True,
+        )
+        with direct_vram_load_context():
+            pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(model_id, subfolder=subfolder)
+        trim_host_ram(empty_vram_cache=True)
+        return pipe
+
+
+def load_hunyuan_texgen_direct(model_id: str):
+    """Loads `Hunyuan3DPaintPipeline` directly onto GPU VRAM without `UNet2p5DConditionModel`'s
+    default ~16 GB CPU `float32` + `diffusion_pytorch_model.bin` staging spike, evicts `.safetensors`
+    and `.bin` OS pagecache after each shard, and stabilizes VAEs in `float32`.
+    """
+    import os
+    import torch
+    import diffusers.pipelines.pipeline_loading_utils as plu
+    import diffusers.pipelines.pipeline_utils as pu
+    from hy3dgen.texgen import Hunyuan3DPaintPipeline
+
+    trim_host_ram(empty_vram_cache=False)
+    if not torch.cuda.is_available():
+        texgen = Hunyuan3DPaintPipeline.from_pretrained(model_id)
+        stabilize_texgen_pipelines_fp32_vae(texgen)
+        return texgen
+
+    orig_load_sub_model = plu.load_sub_model
+    orig_pu_load_sub_model = getattr(pu, "load_sub_model", None)
+    orig_torch_load = torch.load
+
+    import zipfile
+
+    def direct_gpu_torch_load(f, *args, **kwargs):
+        if isinstance(f, (str, os.PathLike)) and str(f).endswith(".bin"):
+            kwargs["map_location"] = "cuda:0"
+            if "mmap" not in kwargs:
+                try:
+                    if zipfile.is_zipfile(f):
+                        kwargs["mmap"] = True
+                except OSError:
+                    pass
+            res = orig_torch_load(f, *args, **kwargs)
+            drop_file_pagecache(f)
+            return res
+        return orig_torch_load(f, *args, **kwargs)
+
+    def direct_gpu_load_sub_model(*args, **kwargs):
+        sub_name = kwargs.get("name", "")
+        class_name = kwargs.get("class_name", "")
+        is_2p5d_unet = sub_name == "unet" and "2p5D" in str(class_name)
+        if is_2p5d_unet:
+            prev_dtype = torch.get_default_dtype()
+            prev_torch_load = torch.load
+            torch.load = direct_gpu_torch_load
+            try:
+                torch.set_default_dtype(torch.float16)
+                with torch.device("cuda"):
+                    sub = orig_load_sub_model(*args, **kwargs)
+            finally:
+                torch.set_default_dtype(prev_dtype)
+                torch.load = prev_torch_load
+            trim_host_ram(empty_vram_cache=True)
+            return sub
+
+        sub = orig_load_sub_model(*args, **kwargs)
+        if isinstance(sub, torch.nn.Module):
+            sub = sub.to("cuda")
+        trim_host_ram(empty_vram_cache=False)
+        return sub
+
+    plu.load_sub_model = direct_gpu_load_sub_model
+    if orig_pu_load_sub_model is not None:
+        pu.load_sub_model = direct_gpu_load_sub_model
+    try:
+        with direct_vram_load_context(stream_diffusers_shards_to_gpu=False):
+            texgen = Hunyuan3DPaintPipeline.from_pretrained(model_id)
+    except Exception as exc:
+        plu.load_sub_model = orig_load_sub_model
+        if orig_pu_load_sub_model is not None:
+            pu.load_sub_model = orig_pu_load_sub_model
+        torch.load = orig_torch_load
+        print(
+            f"[WARN] Direct VRAM Hunyuan texgen loader fallback ({exc}); using standard loader.",
+            flush=True,
+        )
+        with direct_vram_load_context(stream_diffusers_shards_to_gpu=False):
+            texgen = Hunyuan3DPaintPipeline.from_pretrained(model_id)
+    finally:
+        plu.load_sub_model = orig_load_sub_model
+        if orig_pu_load_sub_model is not None:
+            pu.load_sub_model = orig_pu_load_sub_model
+        torch.load = orig_torch_load
+
+    stabilize_texgen_pipelines_fp32_vae(texgen)
+    trim_host_ram(empty_vram_cache=True)
+    return texgen
 
 
 def postprocess_hunyuan_mesh(mesh, max_faces: int = DEFAULT_MAX_FACES):
@@ -153,8 +334,6 @@ def run_image_to_3d(input_path: Path, output_path: Path, model_id: str) -> Path:
     configure_worker_oom_score(500)
 
     from PIL import Image
-    from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
-    from hy3dgen.texgen import Hunyuan3DPaintPipeline
     from image_creator import sanitize_rgba_image
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -165,11 +344,13 @@ def run_image_to_3d(input_path: Path, output_path: Path, model_id: str) -> Path:
     image = sanitize_rgba_image(raw_rgba)
     del raw_rgba
 
-    print(f"[STAGE] Loading Hunyuan3D-2 geometry pipeline ({model_id})...", flush=True)
+    print(f"[STAGE] Loading Hunyuan3D-2 geometry pipeline ({model_id}) directly into VRAM...", flush=True)
     print('[PROGRESS] {"label":"Loading Hunyuan3D-2 Shape","percent":15.0}', flush=True)
-    with direct_vram_load_context():
-        pipeline_shapegen = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(model_id)
-    trim_host_ram(empty_vram_cache=False)
+    pipeline_shapegen = load_hunyuan_shapegen_direct(model_id)
+    print(
+        f"[INFO] Hunyuan3D-2 Shape ready (worker CPU RSS: {host_rss_mib():.0f} MiB, free host RAM: {host_mem_available_gib():.1f} GiB)",
+        flush=True,
+    )
 
     print("[STAGE] Reconstructing 3D character geometry (DiT Flow Matching)...", flush=True)
     print('[PROGRESS] {"label":"3D Geometry DiT","percent":45.0}', flush=True)
@@ -186,10 +367,11 @@ def run_image_to_3d(input_path: Path, output_path: Path, model_id: str) -> Path:
 
     print(f"[STAGE] Loading Hunyuan3D-2 paint pipeline ({model_id})...", flush=True)
     print('[PROGRESS] {"label":"Loading Hunyuan3D-2 Paint","percent":68.0}', flush=True)
-    with direct_vram_load_context():
-        pipeline_texgen = Hunyuan3DPaintPipeline.from_pretrained(model_id)
-    stabilize_texgen_pipelines_fp32_vae(pipeline_texgen)
-    trim_host_ram(empty_vram_cache=False)
+    pipeline_texgen = load_hunyuan_texgen_direct(model_id)
+    print(
+        f"[INFO] Hunyuan3D-2 Paint ready (worker CPU RSS: {host_rss_mib():.0f} MiB, free host RAM: {host_mem_available_gib():.1f} GiB)",
+        flush=True,
+    )
 
     print("[STAGE] Baking multiview texture maps onto 3D mesh...", flush=True)
     print('[PROGRESS] {"label":"Multiview Texture Paint","percent":80.0}', flush=True)

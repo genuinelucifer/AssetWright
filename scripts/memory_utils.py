@@ -126,9 +126,9 @@ def vram_free_gib() -> float:
 class _PagecacheDroppingSafeOpen:
     """Thin proxy around `safetensors.safe_open` that evicts OS file pagecache on close."""
 
-    def __init__(self, orig_fn, filename, framework, device="cpu"):
+    def __init__(self, orig_fn, filename, *args, **kwargs):
         self._filename = filename
-        self._handle = orig_fn(filename, framework=framework, device=device)
+        self._handle = orig_fn(filename, *args, **kwargs)
 
     def __enter__(self):
         return self._handle.__enter__()
@@ -194,19 +194,35 @@ def direct_vram_load_context(
 
     orig_safe_open = safetensors.safe_open
     orig_st_load_file = st_torch.load_file
+    orig_torch_load = torch.load
     patched_modules = []
 
-    def wrapped_safe_open(filename, framework, device="cpu"):
-        return _PagecacheDroppingSafeOpen(orig_safe_open, filename, framework=framework, device=device)
+    def wrapped_safe_open(filename, *args, **kwargs):
+        return _PagecacheDroppingSafeOpen(orig_safe_open, filename, *args, **kwargs)
 
-    def wrapped_st_load_file(filename, device="cpu"):
-        sd = orig_st_load_file(filename, device=device)
+    def wrapped_st_load_file(filename, *args, **kwargs):
+        sd = orig_st_load_file(filename, *args, **kwargs)
         if isinstance(filename, (str, os.PathLike)):
             drop_file_pagecache(filename)
         return sd
 
+    import zipfile
+
+    def wrapped_torch_load(f, *args, **kwargs):
+        if isinstance(f, (str, os.PathLike)) and "mmap" not in kwargs:
+            try:
+                if zipfile.is_zipfile(f):
+                    kwargs["mmap"] = True
+            except OSError:
+                pass
+        res = orig_torch_load(f, *args, **kwargs)
+        if isinstance(f, (str, os.PathLike)):
+            drop_file_pagecache(f)
+        return res
+
     safetensors.safe_open = wrapped_safe_open
     st_torch.load_file = wrapped_st_load_file
+    torch.load = wrapped_torch_load
     if getattr(st_torch, "safe_open", None) is orig_safe_open:
         st_torch.safe_open = wrapped_safe_open
         patched_modules.append((st_torch, "safe_open", orig_safe_open))
@@ -274,6 +290,7 @@ def direct_vram_load_context(
     finally:
         safetensors.safe_open = orig_safe_open
         st_torch.load_file = orig_st_load_file
+        torch.load = orig_torch_load
         for mod, attr, orig_val in patched_modules:
             setattr(mod, attr, orig_val)
         if mlu is not None:
