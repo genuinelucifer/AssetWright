@@ -105,6 +105,7 @@ struct RunningDaemon {
     sink: Arc<EventSinkSlot>,
     python_bin: PathBuf,
     script_path: PathBuf,
+    script_mtime: Option<std::time::SystemTime>,
     idle_timeout_secs: u64,
     pid: u32,
 }
@@ -123,6 +124,8 @@ impl RunningDaemon {
             .arg(idle_timeout_secs.to_string())
             .env("PYTHONUNBUFFERED", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("SAFETENSORS_FAST_GPU", "1")
+            .env("PYTORCH_ALLOC_CONF", "expandable_segments:True")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -197,6 +200,10 @@ impl RunningDaemon {
             });
         });
 
+        let script_mtime = std::fs::metadata(script_path)
+            .and_then(|m| m.modified())
+            .ok();
+
         Ok(Self {
             child,
             stdin,
@@ -204,6 +211,7 @@ impl RunningDaemon {
             sink,
             python_bin: python_bin.to_path_buf(),
             script_path: script_path.to_path_buf(),
+            script_mtime,
             idle_timeout_secs,
             pid,
         })
@@ -382,13 +390,18 @@ impl WarmWorkerManager {
             .lock()
             .map_err(|_| DaemonError::Io("Poisoned daemon mutex".to_string()))?;
 
-        // Respawn if not running, exited, or configured with a different Python interpreter / script
+        let current_mtime = std::fs::metadata(script_path)
+            .and_then(|m| m.modified())
+            .ok();
+
+        // Respawn if not running, exited, updated on disk, or configured with a different Python interpreter / script
         let needs_respawn = match guard.as_mut() {
             None => true,
             Some(d) => {
                 !d.is_alive()
                     || d.python_bin != python_bin
                     || d.script_path != script_path
+                    || d.script_mtime != current_mtime
                     || d.idle_timeout_secs != idle_timeout_secs
             }
         };

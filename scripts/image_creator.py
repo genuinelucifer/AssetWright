@@ -2,10 +2,24 @@
 """Stage 1: 2D A-pose master character generation (FLUX.2) + RGBA alpha isolation (BiRefNet)."""
 
 import argparse
-import gc
 import json
 import sys
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from memory_utils import (  # noqa: E402
+    configure_direct_vram_env,
+    configure_worker_oom_score,
+    direct_vram_load_context,
+    host_mem_available_gib,
+    host_rss_mib,
+    trim_host_ram,
+)
+
+configure_direct_vram_env()
 
 DEFAULT_MODEL_ID = "diffusers/FLUX.2-dev-bnb-4bit"
 DEFAULT_STEPS = 28
@@ -120,7 +134,54 @@ def configure_seamless_conv2d(module, mode: str):
                 sub.padding_mode = "circular"
 
 
+def sanitize_rgba_image(image, alpha_cutoff: int = 32, min_border_ratio: float = 0.14):
+    """Strips residual low-alpha studio backdrop noise (`alpha < alpha_cutoff -> (0,0,0,0)`),
+    crops to the true foreground silhouette (`alpha >= 64`), and centers onto a clean square
+    transparent RGBA canvas with `min_border_ratio` margin so 3D reconstruction (`Hunyuan3D-2`)
+    never mistakes corner alpha noise for a full-frame background wall.
+    """
+    import numpy as np
+    from PIL import Image
+
+    rgba = image.convert("RGBA")
+    arr = np.array(rgba, dtype=np.uint8, copy=True)
+
+    # Zero both RGB and Alpha on faint background sigmoid haze (e.g. alpha 1..31 at studio corners)
+    low_mask = arr[:, :, 3] < alpha_cutoff
+    arr[low_mask] = 0
+
+    # Find tight bounding box of solid foreground pixels
+    fg_ys, fg_xs = np.where(arr[:, :, 3] >= max(alpha_cutoff, 64))
+    if fg_ys.size == 0:
+        fg_ys, fg_xs = np.where(arr[:, :, 3] >= alpha_cutoff)
+
+    if fg_ys.size > 0:
+        top, bottom = int(fg_ys.min()), int(fg_ys.max()) + 1
+        left, right = int(fg_xs.min()), int(fg_xs.max()) + 1
+        cropped = arr[top:bottom, left:right]
+        ch, cw = cropped.shape[:2]
+        obj_span = max(cw, ch)
+        pad_px = max(16, int(round(obj_span * min_border_ratio)))
+        side = max(obj_span + 2 * pad_px, 64)
+
+        canvas_arr = np.zeros((side, side, 4), dtype=np.uint8)
+        ox = (side - cw) // 2
+        oy = (side - ch) // 2
+        canvas_arr[oy : oy + ch, ox : ox + cw] = cropped
+        out = Image.fromarray(canvas_arr, mode="RGBA")
+        if image.size[0] == image.size[1] and image.size[0] >= 256:
+            out = out.resize(image.size, Image.Resampling.LANCZOS)
+            # Re-zero any sub-threshold Lanczos ringing in transparent margin
+            out_arr = np.array(out, dtype=np.uint8, copy=True)
+            out_arr[out_arr[:, :, 3] < (alpha_cutoff // 2)] = 0
+            out = Image.fromarray(out_arr, mode="RGBA")
+        return out
+
+    return Image.fromarray(arr, mode="RGBA")
+
+
 def isolate_and_square(image, segmenter, device: str, dtype, padding: int = 40):
+    import numpy as np
     import torch
     from PIL import Image
     from torchvision import transforms
@@ -139,29 +200,91 @@ def isolate_and_square(image, segmenter, device: str, dtype, padding: int = 40):
     rgba = image.convert("RGBA")
     rgba.putalpha(mask)
 
-    bbox = rgba.getbbox()
+    # Strip faint BiRefNet background sigmoid haze before computing bbox so studio corners never leak
+    arr = np.array(rgba, dtype=np.uint8, copy=True)
+    arr[arr[:, :, 3] < 32] = 0
+    clean_rgba = Image.fromarray(arr, mode="RGBA")
+
+    bbox = clean_rgba.getbbox()
     if bbox:
         left = max(0, bbox[0] - padding)
         top = max(0, bbox[1] - padding)
-        right = min(rgba.width, bbox[2] + padding)
-        bottom = min(rgba.height, bbox[3] + padding)
-        rgba = rgba.crop((left, top, right, bottom))
+        right = min(clean_rgba.width, bbox[2] + padding)
+        bottom = min(clean_rgba.height, bbox[3] + padding)
+        clean_rgba = clean_rgba.crop((left, top, right, bottom))
 
-    max_side = max(rgba.width, rgba.height)
+    max_side = max(clean_rgba.width, clean_rgba.height, 64)
+    # Guarantee enough breathing margin around round/full-bleed props for 3D marching-cubes bounds
+    min_padded_side = int(round(max(clean_rgba.width, clean_rgba.height) * 1.18))
+    max_side = max(max_side, min_padded_side)
     canvas = Image.new("RGBA", (max_side, max_side), (0, 0, 0, 0))
-    offset_x = (max_side - rgba.width) // 2
-    offset_y = (max_side - rgba.height) // 2
-    canvas.paste(rgba, (offset_x, offset_y), rgba)
+    offset_x = (max_side - clean_rgba.width) // 2
+    offset_y = (max_side - clean_rgba.height) // 2
+    canvas.paste(clean_rgba, (offset_x, offset_y), clean_rgba)
     return canvas
+
+
+def load_flux2_pipeline(model_id: str, device: str, compute_dtype):
+    """Loads `Flux2Pipeline` directly into GPU VRAM (`device_map='cuda'`) to avoid a ~20 GB CPU RAM spike."""
+    from diffusers import Flux2Pipeline
+
+    trim_host_ram(empty_vram_cache=False)
+    if device == "cuda":
+        with direct_vram_load_context(stream_diffusers_shards_to_gpu=True):
+            pipe = Flux2Pipeline.from_pretrained(
+                model_id,
+                torch_dtype=compute_dtype,
+                device_map="cuda",
+                low_cpu_mem_usage=True,
+            )
+    else:
+        pipe = Flux2Pipeline.from_pretrained(
+            model_id,
+            torch_dtype=compute_dtype,
+            low_cpu_mem_usage=True,
+        ).to(device)
+
+    pipe.vae.enable_slicing()
+    pipe.vae.enable_tiling()
+    trim_host_ram(empty_vram_cache=False)
+    return pipe
+
+
+def load_birefnet_segmenter(device: str, seg_dtype):
+    """Loads `BiRefNet` onto `device` while trimming temporary CPU staging buffers afterward."""
+    from transformers import AutoModelForImageSegmentation
+
+    with direct_vram_load_context():
+        try:
+            segmenter = (
+                AutoModelForImageSegmentation.from_pretrained(
+                    "ZhengPeng7/BiRefNet",
+                    trust_remote_code=True,
+                    low_cpu_mem_usage=True,
+                    dtype=seg_dtype,
+                )
+                .to(device=device, dtype=seg_dtype)
+                .eval()
+            )
+        except Exception:
+            segmenter = (
+                AutoModelForImageSegmentation.from_pretrained(
+                    "ZhengPeng7/BiRefNet",
+                    trust_remote_code=True,
+                )
+                .to(device=device, dtype=seg_dtype)
+                .eval()
+            )
+    trim_host_ram(empty_vram_cache=False)
+    return segmenter
 
 
 def run_generation(args) -> Path:
     import warnings
     import torch
-    from diffusers import Flux2Pipeline
     from diffusers.utils import logging as diffusers_logging
-    from transformers import AutoModelForImageSegmentation
 
+    configure_worker_oom_score(500)
     warnings.filterwarnings("ignore", category=UserWarning)
     warnings.filterwarnings("ignore", category=FutureWarning)
     diffusers_logging.set_verbosity_error()
@@ -178,14 +301,16 @@ def run_generation(args) -> Path:
     )
     seg_dtype = torch.float16 if device == "cuda" else torch.float32
 
-    print(f"[STAGE] Loading FLUX.2 pipeline ({args.model_id}) on {device}...", flush=True)
-    pipe = Flux2Pipeline.from_pretrained(
-        args.model_id,
-        torch_dtype=compute_dtype,
-    ).to(device)
+    print(
+        f"[STAGE] Loading FLUX.2 pipeline ({args.model_id}) directly onto {device}...",
+        flush=True,
+    )
+    pipe = load_flux2_pipeline(args.model_id, device, compute_dtype)
+    print(
+        f"[INFO] FLUX.2 ready (worker CPU RSS: {host_rss_mib():.0f} MiB, free host RAM: {host_mem_available_gib():.1f} GiB)",
+        flush=True,
+    )
 
-    pipe.vae.enable_slicing()
-    pipe.vae.enable_tiling()
     if args.seamless != "none":
         if hasattr(pipe, "transformer"):
             configure_seamless_conv2d(pipe.transformer, args.seamless)
@@ -194,10 +319,7 @@ def run_generation(args) -> Path:
     segmenter = None
     if not args.skip_isolation:
         print("[STAGE] Loading BiRefNet background segmentation model...", flush=True)
-        segmenter = AutoModelForImageSegmentation.from_pretrained(
-            "ZhengPeng7/BiRefNet",
-            trust_remote_code=True,
-        ).to(device=device, dtype=seg_dtype).eval()
+        segmenter = load_birefnet_segmenter(device, seg_dtype)
 
     char_prompt = args.prompt.strip()
     if args.no_pose_wrapper:
@@ -252,10 +374,8 @@ def run_generation(args) -> Path:
         resolved = args.output.resolve()
         print(f"[OUTPUT] {resolved}", flush=True)
 
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            gc.collect()
-
+    del raw_image, clean_asset
+    trim_host_ram(empty_vram_cache=True)
     return resolved
 
 

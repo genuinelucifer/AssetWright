@@ -55,6 +55,7 @@ def import_single_mesh(model_path: Path):
     obj = bpy.context.active_object
     bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
     bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    obj.rotation_mode = "XYZ"
     bpy.context.view_layer.update()
 
     verts = [obj.matrix_world @ v.co for v in obj.data.vertices]

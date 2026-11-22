@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Phase 6.2 Persistent Warm-VRAM Worker Daemon (`stdin` / `stdout` NDJSON RPC).
 
-Keeps `FLUX.2`, `BiRefNet`, and `Hunyuan3D-2` resident in GPU/unified memory across back-to-back
-requests (eliminating multi-second cold weight loads during multi-asset Game Idea Pack runs),
-while streaming `[PROGRESS]` + `tqdm` updates over `stderr` and auto-unloading after `--idle-timeout`.
+Keeps `FLUX.2`, `BiRefNet`, and `Hunyuan3D-2` resident in GPU VRAM across back-to-back requests
+while streaming weights directly to VRAM (`device_map="cuda"` + `SAFETENSORS_FAST_GPU=1`),
+aggressively returning freed CPU heap pages to Linux via `malloc_trim(0)`, and automatically
+evicting inactive cross-stage models whenever host RAM or GPU VRAM headroom gets tight.
 """
 
 import argparse
-import gc
 import json
 import os
 import sys
@@ -16,10 +16,22 @@ import time
 import traceback
 from pathlib import Path
 
-# Import shared prompt wrappers & isolation helper from sibling `image_creator.py`
+# Configure direct-to-VRAM env vars BEFORE importing `image_creator`, `torch`, or `diffusers`
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+
+from memory_utils import (  # noqa: E402
+    configure_direct_vram_env,
+    configure_worker_oom_score,
+    direct_vram_load_context,
+    host_mem_available_gib,
+    host_rss_mib,
+    trim_host_ram,
+    vram_free_gib,
+)
+
+configure_direct_vram_env()
 
 from image_creator import (  # noqa: E402
     DEFAULT_GUIDANCE_SCALE,
@@ -30,8 +42,21 @@ from image_creator import (  # noqa: E402
     PREFIX_PROMPT,
     SUFFIX_PROMPT,
     isolate_and_square,
+    load_birefnet_segmenter,
+    load_flux2_pipeline,
+    sanitize_rgba_image,
 )
-from image_to_3d import DEFAULT_HUNYUAN_MODEL  # noqa: E402
+from image_to_3d import (  # noqa: E402
+    DEFAULT_HUNYUAN_MODEL,
+    postprocess_hunyuan_mesh,
+    stabilize_texgen_pipelines_fp32_vae,
+)
+
+# Minimum host RAM / GPU VRAM headroom required to keep BOTH Stage 1 and Stage 2 models cached
+# simultaneously during a cold load without starving desktop apps (Chrome, IDE, local LLM).
+MIN_HOST_RAM_GIB_FOR_DUAL_WARM_LOAD = 16.0
+MIN_FREE_VRAM_GIB_FOR_FLUX_LOAD = 36.0
+MIN_FREE_VRAM_GIB_FOR_HUNYUAN_LOAD = 22.0
 
 
 def set_conv2d_padding_mode(module, seamless_mode: str):
@@ -63,29 +88,43 @@ class WarmModelState:
             names.append(f"hunyuan3d:{self.hunyuan_entry[0]}")
         return names
 
+    def unload_stage1_locked(self) -> int:
+        dropped = 0
+        if self.flux_entry is not None:
+            self.flux_entry = None
+            dropped += 1
+        if self.birefnet_entry is not None:
+            self.birefnet_entry = None
+            dropped += 1
+        if dropped > 0:
+            trim_host_ram(empty_vram_cache=True)
+        return dropped
+
+    def unload_stage2_locked(self) -> int:
+        if self.hunyuan_entry is not None:
+            self.hunyuan_entry = None
+            trim_host_ram(empty_vram_cache=True)
+            return 1
+        return 0
+
     def unload_all_locked(self) -> int:
         dropped = len(self.loaded_names())
         self.flux_entry = None
         self.birefnet_entry = None
         self.hunyuan_entry = None
-        gc.collect()
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+        trim_host_ram(empty_vram_cache=True)
         if dropped > 0:
-            print(f"[INFO] Warm daemon unloaded {dropped} cached model(s) from VRAM.", flush=True)
+            print(
+                f"[INFO] Warm daemon unloaded {dropped} cached model(s) "
+                f"(worker CPU RSS: {host_rss_mib():.0f} MiB, free host RAM: {host_mem_available_gib():.1f} GiB).",
+                flush=True,
+            )
         return dropped
 
     def handle_image_gen(self, req: dict) -> dict:
         import warnings
         import torch
-        from diffusers import Flux2Pipeline
         from diffusers.utils import logging as diffusers_logging
-        from transformers import AutoModelForImageSegmentation
 
         warnings.filterwarnings("ignore", category=UserWarning)
         warnings.filterwarnings("ignore", category=FutureWarning)
@@ -120,11 +159,34 @@ class WarmModelState:
 
         warm_hit = self.flux_entry is not None and self.flux_entry[0] == model_id
         if not warm_hit:
-            print(f"[STAGE] Warm Daemon loading FLUX.2 ({model_id}) on {device}...", flush=True)
-            pipe = Flux2Pipeline.from_pretrained(model_id, torch_dtype=compute_dtype).to(device)
-            pipe.vae.enable_slicing()
-            pipe.vae.enable_tiling()
+            if self.flux_entry is not None:
+                self.flux_entry = None
+            trim_host_ram(empty_vram_cache=True)
+
+            avail_ram = host_mem_available_gib()
+            free_vram = vram_free_gib()
+            if self.hunyuan_entry is not None and (
+                avail_ram < MIN_HOST_RAM_GIB_FOR_DUAL_WARM_LOAD
+                or free_vram < MIN_FREE_VRAM_GIB_FOR_FLUX_LOAD
+            ):
+                self.unload_stage2_locked()
+                print(
+                    f"[INFO] Evicted cached Hunyuan3D-2 before loading FLUX.2 "
+                    f"(free host RAM: {host_mem_available_gib():.1f} GiB, free VRAM: {vram_free_gib():.1f} GiB).",
+                    flush=True,
+                )
+
+            print(
+                f"[STAGE] Warm Daemon loading FLUX.2 ({model_id}) directly into {device}...",
+                flush=True,
+            )
+            pipe = load_flux2_pipeline(model_id, device, compute_dtype)
             self.flux_entry = (model_id, pipe, device, compute_dtype)
+            print(
+                f"[INFO] FLUX.2 warm in VRAM (worker CPU RSS: {host_rss_mib():.0f} MiB, "
+                f"free host RAM: {host_mem_available_gib():.1f} GiB, free VRAM: {vram_free_gib():.1f} GiB).",
+                flush=True,
+            )
         else:
             print(f"[STAGE] Reusing warm VRAM FLUX.2 ({model_id})...", flush=True)
             pipe = self.flux_entry[1]
@@ -137,14 +199,7 @@ class WarmModelState:
         if not skip_isolation:
             if self.birefnet_entry is None:
                 print("[STAGE] Warm Daemon loading BiRefNet segmenter...", flush=True)
-                seg_model = (
-                    AutoModelForImageSegmentation.from_pretrained(
-                        "ZhengPeng7/BiRefNet",
-                        trust_remote_code=True,
-                    )
-                    .to(device=device, dtype=seg_dtype)
-                    .eval()
-                )
+                seg_model = load_birefnet_segmenter(device, seg_dtype)
                 self.birefnet_entry = (seg_model, device, seg_dtype)
             segmenter = self.birefnet_entry[0]
 
@@ -188,11 +243,15 @@ class WarmModelState:
 
             clean_asset.save(output_path, format="PNG")
 
+        del raw_img, clean_asset
+        trim_host_ram(empty_vram_cache=True)
+
         resolved = str(output_path.resolve())
         print(f"[OUTPUT] {resolved}", flush=True)
         return {"ok": True, "pid": os.getpid(), "output": resolved, "warm_hit": warm_hit}
 
     def handle_image_to_3d(self, req: dict) -> dict:
+        import torch  # noqa: F401
         from PIL import Image
         from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
         from hy3dgen.texgen import Hunyuan3DPaintPipeline
@@ -206,22 +265,57 @@ class WarmModelState:
 
         warm_hit = self.hunyuan_entry is not None and self.hunyuan_entry[0] == model_id
         if not warm_hit:
+            if self.hunyuan_entry is not None:
+                self.hunyuan_entry = None
+            trim_host_ram(empty_vram_cache=True)
+
+            avail_ram = host_mem_available_gib()
+            free_vram = vram_free_gib()
+            if (self.flux_entry is not None or self.birefnet_entry is not None) and (
+                avail_ram < MIN_HOST_RAM_GIB_FOR_DUAL_WARM_LOAD
+                or free_vram < MIN_FREE_VRAM_GIB_FOR_HUNYUAN_LOAD
+            ):
+                self.unload_stage1_locked()
+                print(
+                    f"[INFO] Evicted cached Stage 1 models before loading Hunyuan3D-2 "
+                    f"(free host RAM: {host_mem_available_gib():.1f} GiB, free VRAM: {vram_free_gib():.1f} GiB).",
+                    flush=True,
+                )
+
             print(f"[STAGE] Warm Daemon loading Hunyuan3D-2 ({model_id})...", flush=True)
             print('[PROGRESS] {"label":"Loading Hunyuan3D-2","percent":15.0}', flush=True)
-            shapegen = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(model_id)
-            texgen = Hunyuan3DPaintPipeline.from_pretrained(model_id)
+            with direct_vram_load_context():
+                shapegen = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(model_id)
+                trim_host_ram(empty_vram_cache=False)
+                texgen = Hunyuan3DPaintPipeline.from_pretrained(model_id)
+            stabilize_texgen_pipelines_fp32_vae(texgen)
+            trim_host_ram(empty_vram_cache=False)
             self.hunyuan_entry = (model_id, shapegen, texgen)
+            print(
+                f"[INFO] Hunyuan3D-2 warm in VRAM (worker CPU RSS: {host_rss_mib():.0f} MiB, "
+                f"free host RAM: {host_mem_available_gib():.1f} GiB, free VRAM: {vram_free_gib():.1f} GiB).",
+                flush=True,
+            )
         else:
             print(f"[STAGE] Reusing warm VRAM Hunyuan3D-2 ({model_id})...", flush=True)
             _, shapegen, texgen = self.hunyuan_entry
+            stabilize_texgen_pipelines_fp32_vae(texgen)
 
-        image = Image.open(input_path).convert("RGBA")
+        raw_rgba = Image.open(input_path).convert("RGBA")
+        image = sanitize_rgba_image(raw_rgba)
+        del raw_rgba
+
         print('[PROGRESS] {"label":"3D Geometry DiT (Warm)","percent":45.0}', flush=True)
         mesh = shapegen(image=image)[0]
+        print('[PROGRESS] {"label":"Optimizing 3D Mesh & UVs","percent":62.0}', flush=True)
+        mesh = postprocess_hunyuan_mesh(mesh)
         print('[PROGRESS] {"label":"Multiview Texture Paint (Warm)","percent":80.0}', flush=True)
         mesh = texgen(mesh, image=image)
         print('[PROGRESS] {"label":"Exporting GLB","percent":95.0}', flush=True)
         mesh.export(str(output_path))
+
+        del mesh, image
+        trim_host_ram(empty_vram_cache=True)
 
         resolved = str(output_path.resolve())
         print(f"[OUTPUT] {resolved}", flush=True)
@@ -241,6 +335,7 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
+    configure_worker_oom_score(500)
 
     # Reserve original stdout strictly for JSON-Lines RPC replies; route all library prints/tqdm to stderr!
     rpc_out = sys.stdout
@@ -297,6 +392,7 @@ def main():
                     reply = {"ok": False, "error": f"Unknown op: {op}"}
                 state.last_used = time.monotonic()
         except Exception as exc:
+            trim_host_ram(empty_vram_cache=True)
             traceback.print_exc(file=sys.stderr)
             reply = {"ok": False, "error": str(exc)}
 
