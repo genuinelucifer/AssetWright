@@ -27,6 +27,7 @@ from memory_utils import (  # noqa: E402
     direct_vram_load_context,
     host_mem_available_gib,
     host_rss_mib,
+    rocm_safe_sdpa_context,
     trim_host_ram,
     vram_free_gib,
 )
@@ -51,6 +52,7 @@ from image_to_3d import (  # noqa: E402
     load_hunyuan_shapegen_direct,
     load_hunyuan_texgen_direct,
     postprocess_hunyuan_mesh,
+    reset_texgen_render_cache,
     stabilize_texgen_pipelines_fp32_vae,
 )
 
@@ -193,60 +195,66 @@ class WarmModelState:
             print(f"[STAGE] Reusing warm VRAM FLUX.2 ({model_id})...", flush=True)
             pipe = self.flux_entry[1]
 
-        if hasattr(pipe, "transformer"):
-            set_conv2d_padding_mode(pipe.transformer, seamless)
-        set_conv2d_padding_mode(pipe.vae, seamless)
+        try:
+            if hasattr(pipe, "transformer"):
+                set_conv2d_padding_mode(pipe.transformer, seamless)
+            set_conv2d_padding_mode(pipe.vae, seamless)
 
-        segmenter = None
-        if not skip_isolation:
-            if self.birefnet_entry is None:
-                print("[STAGE] Warm Daemon loading BiRefNet segmenter...", flush=True)
-                seg_model = load_birefnet_segmenter(device, seg_dtype)
-                self.birefnet_entry = (seg_model, device, seg_dtype)
-            segmenter = self.birefnet_entry[0]
+            segmenter = None
+            if not skip_isolation:
+                if self.birefnet_entry is None:
+                    print("[STAGE] Warm Daemon loading BiRefNet segmenter...", flush=True)
+                    seg_model = load_birefnet_segmenter(device, seg_dtype)
+                    self.birefnet_entry = (seg_model, device, seg_dtype)
+                segmenter = self.birefnet_entry[0]
 
-        full_prompt = prompt if no_pose_wrapper else f"{PREFIX_PROMPT}{prompt}, {SUFFIX_PROMPT}"
+            full_prompt = prompt if no_pose_wrapper else f"{PREFIX_PROMPT}{prompt}, {SUFFIX_PROMPT}"
 
-        def step_cb(_pipe, step_idx, _ts, cb_kwargs):
-            cur = int(step_idx) + 1
-            print(
-                "[PROGRESS] "
-                + json.dumps({"label": "FLUX.2 Denoising (Warm)", "current": cur, "total": steps}),
-                flush=True,
-            )
-            return cb_kwargs
-
-        with torch.inference_mode():
-            gen = torch.Generator(device=device).manual_seed(seed)
-            raw_img = pipe(
-                prompt=full_prompt,
-                width=1024,
-                height=1024,
-                num_inference_steps=steps,
-                guidance_scale=guidance_scale,
-                max_sequence_length=512,
-                generator=gen,
-                callback_on_step_end=step_cb,
-            ).images[0]
-
-            if raw_output is not None:
-                raw_img.save(raw_output, format="PNG")
-
-            if skip_isolation:
-                clean_asset = raw_img.convert("RGBA")
-            else:
-                clean_asset = isolate_and_square(
-                    image=raw_img,
-                    segmenter=segmenter,
-                    device=device,
-                    dtype=seg_dtype,
-                    padding=padding,
+            def step_cb(_pipe, step_idx, _ts, cb_kwargs):
+                cur = int(step_idx) + 1
+                print(
+                    "[PROGRESS] "
+                    + json.dumps({"label": "FLUX.2 Denoising (Warm)", "current": cur, "total": steps}),
+                    flush=True,
                 )
+                return cb_kwargs
 
-            clean_asset.save(output_path, format="PNG")
+            with torch.inference_mode():
+                gen = torch.Generator(device=device).manual_seed(seed)
+                raw_img = pipe(
+                    prompt=full_prompt,
+                    width=1024,
+                    height=1024,
+                    num_inference_steps=steps,
+                    guidance_scale=guidance_scale,
+                    max_sequence_length=512,
+                    generator=gen,
+                    callback_on_step_end=step_cb,
+                ).images[0]
 
-        del raw_img, clean_asset
-        trim_host_ram(empty_vram_cache=True)
+                if raw_output is not None:
+                    raw_img.save(raw_output, format="PNG")
+
+                if skip_isolation:
+                    clean_asset = raw_img.convert("RGBA")
+                else:
+                    clean_asset = isolate_and_square(
+                        image=raw_img,
+                        segmenter=segmenter,
+                        device=device,
+                        dtype=seg_dtype,
+                        padding=padding,
+                    )
+
+                clean_asset.save(output_path, format="PNG")
+
+            del raw_img, clean_asset
+        finally:
+            if seamless != "none":
+                if hasattr(pipe, "transformer"):
+                    set_conv2d_padding_mode(pipe.transformer, "none")
+                set_conv2d_padding_mode(pipe.vae, "none")
+            trim_host_ram(empty_vram_cache=True)
 
         resolved = str(output_path.resolve())
         print(f"[OUTPUT] {resolved}", flush=True)
@@ -285,6 +293,19 @@ class WarmModelState:
             print(f"[STAGE] Warm Daemon loading Hunyuan3D-2 ({model_id}) directly into VRAM...", flush=True)
             print('[PROGRESS] {"label":"Loading Hunyuan3D-2","percent":15.0}', flush=True)
             shapegen = load_hunyuan_shapegen_direct(model_id)
+
+            # Re-check host RAM / VRAM headroom before loading Stage 2 Paint so desktop apps stay safe
+            if (self.flux_entry is not None or self.birefnet_entry is not None) and (
+                host_mem_available_gib() < MIN_HOST_RAM_GIB_FOR_DUAL_WARM_LOAD
+                or vram_free_gib() < 12.0
+            ):
+                self.unload_stage1_locked()
+                print(
+                    f"[INFO] Evicted cached Stage 1 models before loading Hunyuan3D-2 Paint "
+                    f"(free host RAM: {host_mem_available_gib():.1f} GiB, free VRAM: {vram_free_gib():.1f} GiB).",
+                    flush=True,
+                )
+
             texgen = load_hunyuan_texgen_direct(model_id)
             self.hunyuan_entry = (model_id, shapegen, texgen)
             print(
@@ -301,17 +322,21 @@ class WarmModelState:
         image = sanitize_rgba_image(raw_rgba)
         del raw_rgba
 
-        print('[PROGRESS] {"label":"3D Geometry DiT (Warm)","percent":45.0}', flush=True)
-        mesh = shapegen(image=image)[0]
-        print('[PROGRESS] {"label":"Optimizing 3D Mesh & UVs","percent":62.0}', flush=True)
-        mesh = postprocess_hunyuan_mesh(mesh)
-        print('[PROGRESS] {"label":"Multiview Texture Paint (Warm)","percent":80.0}', flush=True)
-        mesh = texgen(mesh, image=image)
-        print('[PROGRESS] {"label":"Exporting GLB","percent":95.0}', flush=True)
-        mesh.export(str(output_path))
-
-        del mesh, image
-        trim_host_ram(empty_vram_cache=True)
+        try:
+            with rocm_safe_sdpa_context():
+                print('[PROGRESS] {"label":"3D Geometry DiT (Warm)","percent":45.0}', flush=True)
+                mesh = shapegen(image=image)[0]
+                print('[PROGRESS] {"label":"Optimizing 3D Mesh & UVs","percent":62.0}', flush=True)
+                mesh = postprocess_hunyuan_mesh(mesh)
+                print('[PROGRESS] {"label":"Multiview Texture Paint (Warm)","percent":80.0}', flush=True)
+                mesh = texgen(mesh, image=image)
+            print('[PROGRESS] {"label":"Exporting GLB","percent":95.0}', flush=True)
+            mesh.export(str(output_path))
+            del mesh
+        finally:
+            reset_texgen_render_cache(texgen)
+            del image
+            trim_host_ram(empty_vram_cache=True)
 
         resolved = str(output_path.resolve())
         print(f"[OUTPUT] {resolved}", flush=True)

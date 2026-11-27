@@ -98,6 +98,23 @@ impl EventSinkSlot {
     }
 }
 
+fn worker_scripts_mtime(script_path: &Path) -> Option<std::time::SystemTime> {
+    let mut latest = std::fs::metadata(script_path)
+        .and_then(|m| m.modified())
+        .ok();
+    if let Some(dir) = script_path.parent() {
+        for sibling in ["image_creator.py", "image_to_3d.py", "memory_utils.py"] {
+            if let Ok(mtime) = std::fs::metadata(dir.join(sibling)).and_then(|m| m.modified()) {
+                latest = Some(match latest {
+                    Some(prev) => prev.max(mtime),
+                    None => mtime,
+                });
+            }
+        }
+    }
+    latest
+}
+
 struct RunningDaemon {
     child: Child,
     stdin: ChildStdin,
@@ -125,7 +142,6 @@ impl RunningDaemon {
             .env("PYTHONUNBUFFERED", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("SAFETENSORS_FAST_GPU", "1")
-            .env("PYTORCH_ALLOC_CONF", "expandable_segments:True")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -200,9 +216,7 @@ impl RunningDaemon {
             });
         });
 
-        let script_mtime = std::fs::metadata(script_path)
-            .and_then(|m| m.modified())
-            .ok();
+        let script_mtime = worker_scripts_mtime(script_path);
 
         Ok(Self {
             child,
@@ -390,9 +404,7 @@ impl WarmWorkerManager {
             .lock()
             .map_err(|_| DaemonError::Io("Poisoned daemon mutex".to_string()))?;
 
-        let current_mtime = std::fs::metadata(script_path)
-            .and_then(|m| m.modified())
-            .ok();
+        let current_mtime = worker_scripts_mtime(script_path);
 
         // Respawn if not running, exited, updated on disk, or configured with a different Python interpreter / script
         let needs_respawn = match guard.as_mut() {

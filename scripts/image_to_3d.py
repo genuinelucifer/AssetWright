@@ -16,6 +16,7 @@ from memory_utils import (  # noqa: E402
     drop_file_pagecache,
     host_mem_available_gib,
     host_rss_mib,
+    rocm_safe_sdpa_context,
     trim_host_ram,
 )
 
@@ -115,12 +116,14 @@ def load_hunyuan_shapegen_direct(model_id: str, subfolder: str = "hunyuan3d-dit-
 
 
 def load_hunyuan_texgen_direct(model_id: str):
-    """Loads `Hunyuan3DPaintPipeline` directly onto GPU VRAM without `UNet2p5DConditionModel`'s
-    default ~16 GB CPU `float32` + `diffusion_pytorch_model.bin` staging spike, evicts `.safetensors`
-    and `.bin` OS pagecache after each shard, and stabilizes VAEs in `float32`.
+    """Loads `Hunyuan3DPaintPipeline` directly onto GPU VRAM without `Light_Shadow_Remover`'s
+    or `UNet2p5DConditionModel`'s default ~16 GiB CPU `float32` + `.bin` staging spike (~4.7 GiB
+    peak / <1 GiB steady-state anon RSS), evicts OS pagecache after each shard, and stabilizes
+    VAEs in `float32`.
     """
     import os
     import torch
+    from accelerate.hooks import remove_hook_from_module
     import diffusers.pipelines.pipeline_loading_utils as plu
     import diffusers.pipelines.pipeline_utils as pu
     from hy3dgen.texgen import Hunyuan3DPaintPipeline
@@ -135,17 +138,12 @@ def load_hunyuan_texgen_direct(model_id: str):
     orig_pu_load_sub_model = getattr(pu, "load_sub_model", None)
     orig_torch_load = torch.load
 
-    import zipfile
-
     def direct_gpu_torch_load(f, *args, **kwargs):
         if isinstance(f, (str, os.PathLike)) and str(f).endswith(".bin"):
+            # Streaming directly to GPU with mmap=False avoids faulting multi-GB .bin
+            # checkpoints into Linux RSS (VmHWM) while keeping peak CPU RAM minimal.
             kwargs["map_location"] = "cuda:0"
-            if "mmap" not in kwargs:
-                try:
-                    if zipfile.is_zipfile(f):
-                        kwargs["mmap"] = True
-                except OSError:
-                    pass
+            kwargs["mmap"] = False
             res = orig_torch_load(f, *args, **kwargs)
             drop_file_pagecache(f)
             return res
@@ -153,33 +151,37 @@ def load_hunyuan_texgen_direct(model_id: str):
 
     def direct_gpu_load_sub_model(*args, **kwargs):
         sub_name = kwargs.get("name", "")
-        class_name = kwargs.get("class_name", "")
-        is_2p5d_unet = sub_name == "unet" and "2p5D" in str(class_name)
-        if is_2p5d_unet:
-            prev_dtype = torch.get_default_dtype()
-            prev_torch_load = torch.load
-            torch.load = direct_gpu_torch_load
-            try:
-                torch.set_default_dtype(torch.float16)
-                with torch.device("cuda"):
-                    sub = orig_load_sub_model(*args, **kwargs)
-            finally:
-                torch.set_default_dtype(prev_dtype)
-                torch.load = prev_torch_load
-            trim_host_ram(empty_vram_cache=True)
-            return sub
-
-        sub = orig_load_sub_model(*args, **kwargs)
-        if isinstance(sub, torch.nn.Module):
-            sub = sub.to("cuda")
-        trim_host_ram(empty_vram_cache=False)
+        class_name = str(kwargs.get("class_name", ""))
+        prev_torch_load = torch.load
+        torch.load = direct_gpu_torch_load
+        try:
+            if sub_name == "unet" and "2p5D" in class_name:
+                prev_dtype = torch.get_default_dtype()
+                try:
+                    torch.set_default_dtype(torch.float16)
+                    with torch.device("cuda"):
+                        sub = orig_load_sub_model(*args, **kwargs)
+                finally:
+                    torch.set_default_dtype(prev_dtype)
+            elif sub_name in ("unet", "vae", "text_encoder"):
+                kwargs["device_map"] = {"": "cuda:0"}
+                sub = orig_load_sub_model(*args, **kwargs)
+                if isinstance(sub, torch.nn.Module):
+                    # Detach accelerate's dispatch hook so hy3dgen's subsequent `pipeline.to("cuda")`
+                    # does not raise a sequential-offload ValueError.
+                    remove_hook_from_module(sub, recurse=True)
+            else:
+                sub = orig_load_sub_model(*args, **kwargs)
+        finally:
+            torch.load = prev_torch_load
+        trim_host_ram(empty_vram_cache=True)
         return sub
 
     plu.load_sub_model = direct_gpu_load_sub_model
     if orig_pu_load_sub_model is not None:
         pu.load_sub_model = direct_gpu_load_sub_model
     try:
-        with direct_vram_load_context(stream_diffusers_shards_to_gpu=False):
+        with direct_vram_load_context(stream_diffusers_shards_to_gpu=True):
             texgen = Hunyuan3DPaintPipeline.from_pretrained(model_id)
     except Exception as exc:
         plu.load_sub_model = orig_load_sub_model
@@ -201,6 +203,18 @@ def load_hunyuan_texgen_direct(model_id: str):
     stabilize_texgen_pipelines_fp32_vae(texgen)
     trim_host_ram(empty_vram_cache=True)
     return texgen
+
+
+def reset_texgen_render_cache(texgen) -> None:
+    """Releases per-mesh vertex/UV/texture tensors retained on `texgen.render` after painting so
+    warm-mode reuse does not leak GPU/CPU buffers or carry stale mesh state across assets.
+    """
+    render = getattr(texgen, "render", None)
+    if render is None:
+        return
+    for attr in ("mesh_copy", "vtx_pos", "pos_idx", "vtx_uv", "uv_idx", "tex"):
+        if hasattr(render, attr):
+            setattr(render, attr, None)
 
 
 def postprocess_hunyuan_mesh(mesh, max_faces: int = DEFAULT_MAX_FACES):
@@ -354,7 +368,8 @@ def run_image_to_3d(input_path: Path, output_path: Path, model_id: str) -> Path:
 
     print("[STAGE] Reconstructing 3D character geometry (DiT Flow Matching)...", flush=True)
     print('[PROGRESS] {"label":"3D Geometry DiT","percent":45.0}', flush=True)
-    mesh = pipeline_shapegen(image=image)[0]
+    with rocm_safe_sdpa_context():
+        mesh = pipeline_shapegen(image=image)[0]
 
     # Free shape-DiT weights before mesh cleanup & multiview texture paint to minimize RAM/VRAM peak
     del pipeline_shapegen
@@ -375,7 +390,11 @@ def run_image_to_3d(input_path: Path, output_path: Path, model_id: str) -> Path:
 
     print("[STAGE] Baking multiview texture maps onto 3D mesh...", flush=True)
     print('[PROGRESS] {"label":"Multiview Texture Paint","percent":80.0}', flush=True)
-    mesh = pipeline_texgen(mesh, image=image)
+    try:
+        with rocm_safe_sdpa_context():
+            mesh = pipeline_texgen(mesh, image=image)
+    finally:
+        reset_texgen_render_cache(pipeline_texgen)
 
     print("[STAGE] Exporting binary glTF (.glb)...", flush=True)
     print('[PROGRESS] {"label":"Exporting GLB","percent":95.0}', flush=True)

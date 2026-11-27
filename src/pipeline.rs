@@ -1399,7 +1399,6 @@ fn run_streaming_command(
 
     cmd.env("PYTHONUNBUFFERED", "1")
         .env("SAFETENSORS_FAST_GPU", "1")
-        .env("PYTORCH_ALLOC_CONF", "expandable_segments:True")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

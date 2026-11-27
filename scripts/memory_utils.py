@@ -23,7 +23,42 @@ from pathlib import Path
 def configure_direct_vram_env() -> None:
     """Must be called BEFORE importing `torch`, `safetensors`, `transformers`, or `diffusers`."""
     os.environ.setdefault("SAFETENSORS_FAST_GPU", "1")
-    os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+
+
+@contextlib.contextmanager
+def rocm_safe_sdpa_context():
+    """Forces deterministic math SDPA on AMD ROCm (`torch.version.hip`) during `float16`
+    diffusion inference.
+
+    On AMD RDNA3.5 (`gfx1151` / Strix Halo), ROCm's fused `flash_sdp` / `mem_efficient_sdp`
+    kernels can non-deterministically corrupt `float16` attention activations—especially on
+    warm-model reuse runs after `torch.cuda.empty_cache()`—producing solid black `NaN` frames,
+    horizontal scanlines, or rainbow stripes in Hunyuan3D-2 Paint (`delight_model` and
+    `multiview_model`). Using `math_sdp` produces bit-identical output on every run.
+    """
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        try:
+            import torch as torch_mod
+        except ImportError:
+            yield
+            return
+    if getattr(torch_mod.version, "hip", None) is None or not torch_mod.cuda.is_available():
+        yield
+        return
+
+    prev_flash = torch_mod.backends.cuda.flash_sdp_enabled()
+    prev_mem_eff = torch_mod.backends.cuda.mem_efficient_sdp_enabled()
+    prev_math = torch_mod.backends.cuda.math_sdp_enabled()
+    torch_mod.backends.cuda.enable_flash_sdp(False)
+    torch_mod.backends.cuda.enable_mem_efficient_sdp(False)
+    torch_mod.backends.cuda.enable_math_sdp(True)
+    try:
+        yield
+    finally:
+        torch_mod.backends.cuda.enable_flash_sdp(prev_flash)
+        torch_mod.backends.cuda.enable_mem_efficient_sdp(prev_mem_eff)
+        torch_mod.backends.cuda.enable_math_sdp(prev_math)
 
 
 def drop_file_pagecache(path: str | os.PathLike) -> None:
@@ -209,7 +244,12 @@ def direct_vram_load_context(
     import zipfile
 
     def wrapped_torch_load(f, *args, **kwargs):
-        if isinstance(f, (str, os.PathLike)) and "mmap" not in kwargs:
+        map_loc = kwargs.get("map_location")
+        targets_gpu = (
+            (isinstance(map_loc, str) and map_loc.startswith("cuda"))
+            or (isinstance(map_loc, torch.device) and map_loc.type == "cuda")
+        )
+        if isinstance(f, (str, os.PathLike)) and "mmap" not in kwargs and not targets_gpu:
             try:
                 if zipfile.is_zipfile(f):
                     kwargs["mmap"] = True
