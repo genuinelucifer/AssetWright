@@ -43,7 +43,7 @@ use crate::ui::project_panel::{
 };
 use crate::ui::scene_composer::{SceneComposerState, SceneSpriteEntry, show_scene_composer};
 use crate::ui::settings::{render_binary_badge, show_settings_window};
-use crate::ui::disclosure_toggle_button;
+use crate::ui::{StatusIconKind, disclosure_toggle_button, paint_status_icon};
 use crate::ui::viewports::{
     ViewportActions, ViewportContext, ViewportSettings, show_concept_viewport,
     show_model_3d_viewport, show_spritesheet_viewport,
@@ -889,13 +889,13 @@ impl AssetWrightApp {
             match self.export_active_asset_to_dir(&fmts, &expanded, fps) {
                 Ok(sum) => {
                     self.export_dialog.last_status = Some(format!(
-                        "✓ Wrote {} file(s) to {}",
+                        "√ Wrote {} file(s) to {}",
                         sum.written_files.len(),
                         expanded.display()
                     ));
                 }
                 Err(e) => {
-                    self.export_dialog.last_status = Some(format!("✗ {e}"));
+                    self.export_dialog.last_status = Some(format!("× {e}"));
                     self.logs.push(LogLevel::Error, e.to_string());
                 }
             }
@@ -905,13 +905,13 @@ impl AssetWrightApp {
             match self.export_open_project_bundle(&fmts, &expanded, fps) {
                 Ok(sum) => {
                     self.export_dialog.last_status = Some(format!(
-                        "✓ Exported project bundle ({} files) to {}",
+                        "√ Exported project bundle ({} files) to {}",
                         sum.written_files.len(),
                         expanded.display()
                     ));
                 }
                 Err(e) => {
-                    self.export_dialog.last_status = Some(format!("✗ {e}"));
+                    self.export_dialog.last_status = Some(format!("× {e}"));
                     self.logs.push(LogLevel::Error, e.to_string());
                 }
             }
@@ -1313,7 +1313,7 @@ impl AssetWrightApp {
                 self.logs.push(
                     LogLevel::Info,
                     format!(
-                        "Loaded 2D concept image: {} ({width}×{height})",
+                        "Loaded 2D concept image: {} ({width}x{height})",
                         path.display()
                     ),
                 );
@@ -1361,7 +1361,7 @@ impl AssetWrightApp {
                 self.logs.push(
                     LogLevel::Info,
                     format!(
-                        "Loaded spritesheet: {} ({width}×{height})",
+                        "Loaded spritesheet: {} ({width}x{height})",
                         path.display()
                     ),
                 );
@@ -1654,7 +1654,7 @@ impl AssetWrightApp {
                         self.logs.push(
                             LogLevel::Stage,
                             format!(
-                                "📦 Batch Queue ({done_idx}/{}): advancing to asset '{next_id}'...",
+                                "🗄 Batch Queue ({done_idx}/{}): advancing to asset '{next_id}'...",
                                 self.batch_total
                             ),
                         );
@@ -1666,7 +1666,7 @@ impl AssetWrightApp {
                         self.logs.push(
                             LogLevel::Stage,
                             format!(
-                                "🎉 Completed full Asset Pack batch ({} assets)! Open 🕹 Scene to preview together.",
+                                "★ Completed full Asset Pack batch ({} assets)! Open 🕹 Scene to preview together.",
                                 self.batch_total
                             ),
                         );
@@ -1876,9 +1876,9 @@ impl AssetWrightApp {
         egui::Panel::top("top_header_bar").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.heading("🎮 AssetWright");
+                ui.heading("🕹 AssetWright");
                 if let Some(ref ws) = self.project {
-                    ui.strong(format!("• 📁 {}", ws.config().project_name));
+                    ui.strong(format!("• 🗀 {}", ws.config().project_name));
                 } else {
                     ui.weak("v0.2 • Scratch Mode");
                 }
@@ -1906,7 +1906,7 @@ impl AssetWrightApp {
                 }
 
                 if ui
-                    .button("🎬 Game Idea Pack")
+                    .button("🎞 Game Idea Pack")
                     .on_hover_text("AI Art Director: turn a 1-paragraph game pitch into a Style Bible + full multi-asset project kit")
                     .clicked()
                 {
@@ -1914,7 +1914,7 @@ impl AssetWrightApp {
                 }
 
                 if ui
-                    .button("📦 Export")
+                    .button("🗄 Export")
                     .on_hover_text("Export ready-to-use bundles for Godot 4, Bevy, Aseprite, Tiled, TexturePacker, or Unity")
                     .clicked()
                 {
@@ -1935,7 +1935,7 @@ impl AssetWrightApp {
 
                 if self.batch_total > 0 && (self.stage.is_busy() || !self.batch_queue.is_empty()) {
                     let cur = self.batch_total.saturating_sub(self.batch_queue.len());
-                    ui.weak(format!("📦 Batch {cur}/{}", self.batch_total));
+                    ui.weak(format!("🗄 Batch {cur}/{}", self.batch_total));
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1944,9 +1944,9 @@ impl AssetWrightApp {
                     }
 
                     let (theme_label, theme_tip) = if self.config.dark_mode {
-                        ("☀ Light", "Switch to Light Mode")
+                        ("☉ Light", "Switch to Light Mode")
                     } else {
-                        ("🌙 Dark", "Switch to Dark Mode")
+                        ("☪ Dark", "Switch to Dark Mode")
                     };
                     if ui.button(theme_label).on_hover_text(theme_tip).clicked() {
                         self.config.dark_mode = !self.config.dark_mode;
@@ -1956,7 +1956,7 @@ impl AssetWrightApp {
 
                     let is_busy = self.stage.is_busy();
                     if ui
-                        .add_enabled(!is_busy, egui::Button::new("➕ New Project"))
+                        .add_enabled(!is_busy, egui::Button::new("✚ New Project"))
                         .on_hover_text("Create a new self-contained project folder (assetwright.json)")
                         .clicked()
                     {
@@ -1964,7 +1964,7 @@ impl AssetWrightApp {
                     }
 
                     if ui
-                        .add_enabled(!is_busy, egui::Button::new("📂 Open Project"))
+                        .add_enabled(!is_busy, egui::Button::new("🗁 Open Project"))
                         .on_hover_text("Open an existing project folder containing assetwright.json")
                         .clicked()
                         && let Some(picked) = pick_project_folder_or_file()
@@ -1980,7 +1980,7 @@ impl AssetWrightApp {
                     if !recent_projs.is_empty() {
                         let mut chosen_proj: Option<PathBuf> = None;
                         egui::ComboBox::from_id_salt("recent_projects_top_combo")
-                            .selected_text(format!("📁 Recent ({})", recent_projs.len()))
+                            .selected_text(format!("🗀 Recent ({})", recent_projs.len()))
                             .width(150.0)
                             .show_ui(ui, |ui| {
                                 for pdir in &recent_projs {
@@ -2013,7 +2013,7 @@ impl AssetWrightApp {
 
                     if self.project.is_none() {
                         if ui
-                            .button("📂 Load Folder")
+                            .button("🗁 Load Folder")
                             .on_hover_text("Load an existing asset folder (.png, .glb, _spritesheet.png) into all 3 viewports")
                             .clicked()
                             && let Some(folder) = rfd::FileDialog::new()
@@ -2029,9 +2029,9 @@ impl AssetWrightApp {
                                 .last_run_dir
                                 .as_ref()
                                 .and_then(|d| d.file_name().and_then(|s| s.to_str()))
-                                .map(|name| format!("🕘 {name}"))
+                                .map(|name| format!("⏱ {name}"))
                                 .unwrap_or_else(|| {
-                                    format!("🕘 Recent ({})", self.recent_runs.len())
+                                    format!("⏱ Recent ({})", self.recent_runs.len())
                                 });
 
                             let mut picked_run_dir: Option<PathBuf> = None;
@@ -2072,7 +2072,7 @@ impl AssetWrightApp {
             LlmConnectionState::NotChecked => ui
                 .add(
                     egui::Label::new(
-                        egui::RichText::new(format!("● LLM: {}", self.config.llm_base_url)).weak(),
+                        egui::RichText::new(format!("⏺ LLM: {}", self.config.llm_base_url)).weak(),
                     )
                     .sense(egui::Sense::click()),
                 )
@@ -2084,7 +2084,7 @@ impl AssetWrightApp {
                 } else {
                     egui::Color32::from_rgb(180, 110, 10)
                 };
-                ui.colored_label(col, "◌ Checking Local LLM...");
+                ui.colored_label(col, "○ Checking Local LLM...");
                 false
             }
             LlmConnectionState::Connected { models } => {
@@ -2099,7 +2099,7 @@ impl AssetWrightApp {
                     egui::Color32::from_rgb(25, 135, 60)
                 };
                 ui.add(
-                    egui::Label::new(egui::RichText::new(format!("● LLM: {active}")).color(col))
+                    egui::Label::new(egui::RichText::new(format!("⏺ LLM: {active}")).color(col))
                         .sense(egui::Sense::click()),
                 )
                 .on_hover_text("Click to refresh Local LLM models")
@@ -2112,7 +2112,7 @@ impl AssetWrightApp {
                     egui::Color32::from_rgb(195, 40, 40)
                 };
                 ui.add(
-                    egui::Label::new(egui::RichText::new("● LLM Offline").color(col))
+                    egui::Label::new(egui::RichText::new("⏺ LLM Offline").color(col))
                         .sense(egui::Sense::click()),
                 )
                 .on_hover_text(format!("{reason}\n(Click to retry)"))
@@ -2157,7 +2157,7 @@ impl AssetWrightApp {
                             .corner_radius(6.0)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.strong("🐍 Python Venv Path");
+                                    ui.strong("⌨ Python Venv Path");
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -2182,7 +2182,7 @@ impl AssetWrightApp {
                                         self.persist_config();
                                     }
                                     if ui
-                                        .add_enabled(!is_busy, egui::Button::new("📁"))
+                                        .add_enabled(!is_busy, egui::Button::new("🗀"))
                                         .on_hover_text("Browse for Python venv interpreter")
                                         .clicked()
                                         && let Some(picked) = rfd::FileDialog::new()
@@ -2233,7 +2233,7 @@ impl AssetWrightApp {
                             if ui
                                 .add_enabled(
                                     can_refine,
-                                    egui::Button::new("✨ Refine Prompt (Local LLM)"),
+                                    egui::Button::new("★ Refine Prompt (Local LLM)"),
                                 )
                                 .on_hover_text("Send prompt to localhost LLM to optimize for A-pose 3D character reconstruction")
                                 .clicked()
@@ -2245,14 +2245,14 @@ impl AssetWrightApp {
                             if self.stage == PipelineStage::RefiningPrompt {
                                 ui.add(egui::Spinner::new().size(15.0));
                                 if self.llm_thinking_chars > 0 {
-                                    ui.weak(format!("🧠 {} chars", self.llm_thinking_chars));
+                                    ui.weak(format!("★ {} chars", self.llm_thinking_chars));
                                 }
                             }
 
                             if ui
                                 .add_enabled(
                                     !is_busy && !self.raw_prompt.trim().is_empty(),
-                                    egui::Button::new("⤵ Copy Raw"),
+                                    egui::Button::new("⮫ Copy Raw"),
                                 )
                                 .on_hover_text("Copy raw prompt directly into Refined Prompt box")
                                 .clicked()
@@ -2342,7 +2342,7 @@ impl AssetWrightApp {
                         disclosure_toggle_button(
                             ui,
                             &mut self.style_options_open,
-                            "🎨 Camera, Motions & Pixel-Art Style",
+                            "🖊 Camera, Motions & Pixel-Art Style",
                         );
                         if self.style_options_open {
                             self.render_style_and_motion_card(ui, is_busy);
@@ -2357,7 +2357,7 @@ impl AssetWrightApp {
                                 .add_enabled(
                                     !is_busy && active_prompt_nonempty,
                                     egui::Button::new(
-                                        egui::RichText::new("🚀 Generate Asset").strong(),
+                                        egui::RichText::new("☄ Generate Asset").strong(),
                                     )
                                     .min_size(egui::vec2(210.0, 32.0)),
                                 )
@@ -2465,7 +2465,7 @@ impl AssetWrightApp {
                                 }
                                 if !self.logs.is_empty()
                                     && ui
-                                        .small_button("📋 Copy All")
+                                        .small_button("🗐 Copy All")
                                         .on_hover_text(
                                             "Copy all console lines to clipboard (also saved to local/session.log)",
                                         )
@@ -2880,7 +2880,7 @@ impl AssetWrightApp {
                 });
 
             if ui
-                .add_enabled(!is_busy && !self.raw_prompt.trim().is_empty(), egui::Button::new("🧭 Auto"))
+                .add_enabled(!is_busy && !self.raw_prompt.trim().is_empty(), egui::Button::new("⌖ Auto"))
                 .on_hover_text("Auto-detect asset pipeline from your prompt using Local LLM + heuristics")
                 .clicked()
             {
@@ -3004,7 +3004,7 @@ fn render_step_row(
     ui.horizontal(|ui| {
         match state {
             StepState::Pending => {
-                ui.weak("○");
+                paint_status_icon(ui, StatusIconKind::EmptyDot, ui.visuals().weak_text_color());
                 ui.weak(title);
             }
             StepState::Running => {
@@ -3012,12 +3012,12 @@ fn render_step_row(
                 ui.strong(title);
             }
             StepState::Done { elapsed_secs } => {
-                ui.colored_label(ok_col, "✓");
+                paint_status_icon(ui, StatusIconKind::Check, ok_col);
                 ui.label(title);
                 ui.weak(format!("({elapsed_secs:.1}s)"));
             }
             StepState::Error(_) => {
-                ui.colored_label(err_col, "✗");
+                paint_status_icon(ui, StatusIconKind::Cross, err_col);
                 ui.colored_label(err_col, title);
             }
         }

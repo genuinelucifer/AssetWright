@@ -244,7 +244,7 @@ pub fn discover_recent_runs(output_root: impl AsRef<Path>) -> Vec<RecentRunEntry
             manifest.refined_prompt.trim()
         };
         let short_prompt: String = prompt_preview.chars().take(36).collect();
-        let status_mark = if manifest.completed { "✓" } else { "◐" };
+        let status_mark = if manifest.completed { "√" } else { "◑" };
         let label = if short_prompt.is_empty() {
             format!("{status_mark} {}", manifest.run_id)
         } else {

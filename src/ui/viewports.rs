@@ -398,7 +398,7 @@ pub fn show_concept_viewport(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if asset.is_some()
                         && ui
-                            .small_button("✕")
+                            .small_button("×")
                             .on_hover_text("Clear 2D concept viewport")
                             .clicked()
                     {
@@ -406,7 +406,7 @@ pub fn show_concept_viewport(
                         vp_settings.concept_transform.reset();
                     }
                     if ui
-                        .small_button("📂 PNG")
+                        .small_button("🗁 PNG")
                         .on_hover_text("Load an existing PNG image to preview")
                         .clicked()
                         && let Some(path) = rfd::FileDialog::new()
@@ -506,14 +506,14 @@ pub fn show_model_3d_viewport(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if viewer.has_model()
                         && ui
-                            .small_button("✕")
+                            .small_button("×")
                             .on_hover_text("Unload 3D model")
                             .clicked()
                     {
                         actions.clear_glb = true;
                     }
                     if ui
-                        .small_button("📂 GLB")
+                        .small_button("🗁 GLB")
                         .on_hover_text("Load an existing .glb / .gltf model to preview")
                         .clicked()
                         && let Some(path) = rfd::FileDialog::new()
@@ -666,7 +666,7 @@ pub fn show_spritesheet_viewport(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if asset.is_some()
                         && ui
-                            .small_button("✕")
+                            .small_button("×")
                             .on_hover_text("Clear spritesheet viewport")
                             .clicked()
                     {
@@ -675,14 +675,14 @@ pub fn show_spritesheet_viewport(
                     }
                     if (has_run_dir || asset.is_some())
                         && ui
-                            .small_button("📂 Run Dir")
+                            .small_button("🗁 Run Dir")
                             .on_hover_text("Open the current asset run directory in file manager")
                             .clicked()
                     {
                         actions.open_run_folder = true;
                     }
                     if ui
-                        .small_button("📂 Sheet")
+                        .small_button("🗁 Sheet")
                         .on_hover_text("Load an existing spritesheet PNG to preview")
                         .clicked()
                         && let Some(path) = rfd::FileDialog::new()
@@ -725,17 +725,17 @@ pub fn show_spritesheet_viewport(
                             for (mode, label, tip) in [
                                 (
                                     SpritesheetViewportLayout::TiledRepeat3x3,
-                                    "🔁 3×3 Tile",
+                                    "⟳ 3×3 Tile",
                                     "Inspect seamless center tile repeated 3×3 with zero borders",
                                 ),
                                 (
                                     SpritesheetViewportLayout::SheetOnly,
-                                    "▦ 4×4 Sheet",
+                                    "⊞ 4×4 Sheet",
                                     "Show full-width 16-tile autotile sheet only",
                                 ),
                                 (
                                     SpritesheetViewportLayout::SplitSheetAndPlayer,
-                                    "◫ Sheet + 3×3",
+                                    "▣ Sheet + 3×3",
                                     "Show 4×4 autotile sheet alongside live 3×3 seamless tile preview",
                                 ),
                             ] {
@@ -751,12 +751,12 @@ pub fn show_spritesheet_viewport(
                             for (mode, label, tip) in [
                                 (
                                     SpritesheetViewportLayout::SheetOnly,
-                                    "▦ Layers",
+                                    "⊞ Layers",
                                     "Show stacked parallax layer sheet",
                                 ),
                                 (
                                     SpritesheetViewportLayout::ParallaxScroll,
-                                    "🌄 Parallax",
+                                    "🖼 Parallax",
                                     "Live multi-speed scrolling parallax layer preview",
                                 ),
                             ] {
@@ -772,17 +772,17 @@ pub fn show_spritesheet_viewport(
                             for (mode, label, tip) in [
                                 (
                                     SpritesheetViewportLayout::PlayerOnly,
-                                    "🎬 Anim",
+                                    "🎞 Anim",
                                     "Show full-width live 2D animation previewer",
                                 ),
                                 (
                                     SpritesheetViewportLayout::SheetOnly,
-                                    "▦ Sheet",
+                                    "⊞ Sheet",
                                     "Show full-width spritesheet grid only",
                                 ),
                                 (
                                     SpritesheetViewportLayout::SplitSheetAndPlayer,
-                                    "◫ Split",
+                                    "▣ Split",
                                     "Show spritesheet grid alongside live 2D animation player",
                                 ),
                             ] {

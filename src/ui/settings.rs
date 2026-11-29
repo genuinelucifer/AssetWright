@@ -6,6 +6,7 @@ use crate::config::{AppConfig, BinaryStatus};
 use crate::diagnostics::{DiagnosticReport, DiagnosticStatus};
 use crate::isolate::IsolationBackend;
 use crate::state::LlmConnectionState;
+use crate::ui::{StatusIconKind, paint_status_icon};
 
 /// Action triggered inside the Settings window that the parent app should handle.
 #[derive(Debug, Default)]
@@ -42,9 +43,9 @@ pub fn show_settings_window(
             ui.horizontal(|ui| {
                 ui.strong("Appearance:");
                 let mode_btn = if config.dark_mode {
-                    "☀ Switch to Light Mode"
+                    "☉ Switch to Light Mode"
                 } else {
-                    "🌙 Switch to Dark Mode"
+                    "☪ Switch to Dark Mode"
                 };
                 if ui.button(mode_btn).clicked() {
                     config.dark_mode = !config.dark_mode;
@@ -132,7 +133,7 @@ pub fn show_settings_window(
                     ui.end_row();
                 });
 
-            if ui.button("🔌 Test Local LLM Connection").clicked() {
+            if ui.button("⌖ Test Local LLM Connection").clicked() {
                 action.test_llm_clicked = true;
             }
 
@@ -156,7 +157,7 @@ pub fn show_settings_window(
                         {
                             action.config_changed = true;
                         }
-                        if ui.button("📁").on_hover_text("Browse Python executable").clicked()
+                        if ui.button("🗀").on_hover_text("Browse Python executable").clicked()
                             && let Some(picked) = rfd::FileDialog::new()
                                 .set_title("Select Python Venv Interpreter")
                                 .pick_file()
@@ -181,7 +182,7 @@ pub fn show_settings_window(
                         {
                             action.config_changed = true;
                         }
-                        if ui.button("📁").on_hover_text("Browse Hunyuan Python").clicked()
+                        if ui.button("🗀").on_hover_text("Browse Hunyuan Python").clicked()
                             && let Some(picked) = rfd::FileDialog::new()
                                 .set_title("Select Hunyuan3D Python Interpreter")
                                 .pick_file()
@@ -204,7 +205,7 @@ pub fn show_settings_window(
                         {
                             action.config_changed = true;
                         }
-                        if ui.button("📁").on_hover_text("Browse Blender executable").clicked()
+                        if ui.button("🗀").on_hover_text("Browse Blender executable").clicked()
                             && let Some(picked) = rfd::FileDialog::new()
                                 .set_title("Select Blender Executable")
                                 .pick_file()
@@ -227,7 +228,7 @@ pub fn show_settings_window(
                         {
                             action.config_changed = true;
                         }
-                        if ui.button("📁").on_hover_text("Select output root folder").clicked()
+                        if ui.button("🗀").on_hover_text("Select output root folder").clicked()
                             && let Some(folder) = rfd::FileDialog::new()
                                 .set_title("Select Generated Assets Root Directory")
                                 .pick_folder()
@@ -313,7 +314,7 @@ pub fn show_settings_window(
                     );
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .checkbox(&mut config.keep_models_warm, "🔥 Keep Models Warm")
+                            .checkbox(&mut config.keep_models_warm, "⛭ Keep Models Warm")
                             .changed()
                         {
                             action.config_changed = true;
@@ -330,7 +331,7 @@ pub fn show_settings_window(
                             {
                                 action.config_changed = true;
                             }
-                            if ui.small_button("🧹 Unload Now").clicked() {
+                            if ui.small_button("↺ Unload Now").clicked() {
                                 action.unload_vram_clicked = true;
                             }
                         }
@@ -346,7 +347,7 @@ pub fn show_settings_window(
                 if ui
                     .add_enabled(
                         !diagnostics_running,
-                        egui::Button::new("🩺 Run Diagnostics"),
+                        egui::Button::new("🛠 Run Diagnostics"),
                     )
                     .on_hover_text(
                         "Check Python venv, PyTorch ROCm/CUDA GPU, ML packages, Blender, scripts, and Local LLM",
@@ -386,13 +387,13 @@ pub fn show_settings_window(
                     .corner_radius(6.0)
                     .show(ui, |ui| {
                         for item in &report.items {
-                            let (icon, col) = match item.status {
-                                DiagnosticStatus::Pass => ("✓", pass_col),
-                                DiagnosticStatus::Warn => ("⚠", warn_col),
-                                DiagnosticStatus::Fail => ("✗", fail_col),
+                            let (kind, col) = match item.status {
+                                DiagnosticStatus::Pass => (StatusIconKind::Check, pass_col),
+                                DiagnosticStatus::Warn => (StatusIconKind::Warn, warn_col),
+                                DiagnosticStatus::Fail => (StatusIconKind::Cross, fail_col),
                             };
                             ui.horizontal_wrapped(|ui| {
-                                ui.colored_label(col, icon);
+                                paint_status_icon(ui, kind, col);
                                 ui.strong(format!("{}:", item.name));
                                 ui.label(&item.detail);
                             });
@@ -440,18 +441,32 @@ pub fn render_binary_badge(ui: &mut egui::Ui, status: &BinaryStatus) {
         egui::Color32::from_rgb(195, 40, 40)
     };
 
-    match status {
-        BinaryStatus::Valid(resolved) => {
-            ui.colored_label(ok_col, "✓ Found")
-                .on_hover_text(format!("Resolved: {}", resolved.display()));
-        }
-        BinaryStatus::Empty => {
-            ui.colored_label(warn_col, "⚠ Empty")
-                .on_hover_text("Enter the path to the executable.");
-        }
-        BinaryStatus::NotFound(raw) => {
-            ui.colored_label(err_col, "✗ Missing")
-                .on_hover_text(format!("Executable not found: {raw}"));
-        }
+    let (kind, col, text, tip) = match status {
+        BinaryStatus::Valid(resolved) => (
+            StatusIconKind::Check,
+            ok_col,
+            "Found",
+            format!("Resolved: {}", resolved.display()),
+        ),
+        BinaryStatus::Empty => (
+            StatusIconKind::Warn,
+            warn_col,
+            "Empty",
+            "Enter the path to the executable.".to_string(),
+        ),
+        BinaryStatus::NotFound(raw) => (
+            StatusIconKind::Cross,
+            err_col,
+            "Missing",
+            format!("Executable not found: {raw}"),
+        ),
+    };
+
+    if ui.layout().main_dir() == egui::Direction::RightToLeft {
+        ui.colored_label(col, text).on_hover_text(&tip);
+        paint_status_icon(ui, kind, col).on_hover_text(&tip);
+    } else {
+        paint_status_icon(ui, kind, col).on_hover_text(&tip);
+        ui.colored_label(col, text).on_hover_text(&tip);
     }
 }

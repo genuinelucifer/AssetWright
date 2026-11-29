@@ -55,7 +55,7 @@ pub fn show_new_project_modal(
     let mut keep_open = dialog.new_project_modal_open;
     let mut should_close = false;
 
-    egui::Window::new("➕ Create New AssetWright Project")
+    egui::Window::new("✚ Create New AssetWright Project")
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(false)
@@ -84,7 +84,7 @@ pub fn show_new_project_modal(
                                 .desired_width(248.0),
                         );
                         if ui
-                            .button("📁")
+                            .button("🗀")
                             .on_hover_text("Choose parent directory for the new project folder")
                             .clicked()
                             && let Some(dir) = rfd::FileDialog::new()
@@ -104,7 +104,7 @@ pub fn show_new_project_modal(
                 if ui
                     .add_enabled(
                         can_create,
-                        egui::Button::new(egui::RichText::new("✨ Create Project").strong()),
+                        egui::Button::new(egui::RichText::new("★ Create Project").strong()),
                     )
                     .clicked()
                 {
@@ -136,20 +136,20 @@ pub fn show_project_sidebar_card(
         .show(ui, |ui| {
             let Some(ws) = project else {
                 ui.horizontal(|ui| {
-                    ui.strong("📁 Project Workspace");
+                    ui.strong("🗀 Project Workspace");
                     ui.weak("(Scratch Mode)");
                 });
                 ui.weak("Open or create a project folder (1 folder + assetwright.json) to organize multiple game assets and continue anytime.");
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(!is_busy, egui::Button::new("➕ New Project..."))
+                        .add_enabled(!is_busy, egui::Button::new("✚ New Project..."))
                         .clicked()
                     {
                         dialog.new_project_modal_open = true;
                     }
                     if ui
-                        .add_enabled(!is_busy, egui::Button::new("📂 Open Project..."))
+                        .add_enabled(!is_busy, egui::Button::new("🗁 Open Project..."))
                         .on_hover_text("Select a project directory or assetwright.json file")
                         .clicked()
                         && let Some(picked) = pick_project_folder_or_file()
@@ -164,18 +164,18 @@ pub fn show_project_sidebar_card(
             let total_assets = ws.assets().len();
 
             ui.horizontal(|ui| {
-                ui.strong(format!("📁 {}", ws.config().project_name));
+                ui.strong(format!("🗀 {}", ws.config().project_name));
                 ui.weak(format!("({total_assets})"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(!is_busy, egui::Button::new("✕").small())
+                        .add_enabled(!is_busy, egui::Button::new("×").small())
                         .on_hover_text("Close project and return to Scratch Mode")
                         .clicked()
                     {
                         action.close_project = true;
                     }
                     if ui
-                        .small_button("📂")
+                        .small_button("🗁")
                         .on_hover_text(format!(
                             "Open project folder: {}",
                             ws.root_dir().display()
@@ -295,7 +295,7 @@ pub fn show_project_sidebar_card(
                     action.delete_asset_id = active_id_owned.clone();
                 }
                 if ui
-                    .add_enabled(!is_busy, egui::Button::new("📥"))
+                    .add_enabled(!is_busy, egui::Button::new("⮫"))
                     .on_hover_text("Import an existing v0.1 run folder into this project")
                     .clicked()
                     && let Some(folder) = rfd::FileDialog::new()

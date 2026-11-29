@@ -217,7 +217,7 @@ impl SpriteAnimationPlayer {
                 {
                     self.step_prev(meta);
                 }
-                let play_label = if self.playing { "⏸ Pause" } else { "▶ Play" };
+                let play_label = if self.playing { "⏸ Pause" } else { "⏵ Play" };
                 if ui.small_button(play_label).clicked() {
                     self.playing = !self.playing;
                     if self.playing && !self.loop_clip && self.current_frame + 1 >= frame_count {

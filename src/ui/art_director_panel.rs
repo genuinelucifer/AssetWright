@@ -43,7 +43,7 @@ pub fn show_art_director_window(
     let mut keep_open = state.open;
     let mut close_now = false;
 
-    egui::Window::new("🎬 AI Art Director — Game Idea to Asset Pack")
+    egui::Window::new("🎞 AI Art Director — Game Idea to Asset Pack")
         .open(&mut keep_open)
         .resizable(true)
         .default_width(720.0)
@@ -125,7 +125,7 @@ pub fn show_art_director_window(
                             .add_enabled(
                                 can_plan,
                                 egui::Button::new(
-                                    egui::RichText::new("✨ Plan Pack (Local LLM)").strong(),
+                                    egui::RichText::new("★ Plan Pack (Local LLM)").strong(),
                                 ),
                             )
                             .clicked()
@@ -135,7 +135,7 @@ pub fn show_art_director_window(
                         if ui
                             .add_enabled(
                                 !state.planning_busy,
-                                egui::Button::new("⚡ Instant Template Plan"),
+                                egui::Button::new("✪ Instant Template Plan"),
                             )
                             .on_hover_text("Generate a structured starter plan immediately offline")
                             .clicked()
@@ -147,7 +147,7 @@ pub fn show_art_director_window(
                             ui.weak("AI Art Director is designing Style Bible & Asset List...");
                         }
                         if batch_remaining > 0 {
-                            ui.weak(format!("📦 Batch Queue Active: {batch_remaining} remaining"));
+                            ui.weak(format!("🗄 Batch Queue Active: {batch_remaining} remaining"));
                         }
                     });
 
@@ -302,7 +302,7 @@ pub fn show_art_director_window(
                         if ui
                             .add_enabled(
                                 !pipeline_busy && !plan.assets.is_empty(),
-                                egui::Button::new("📥 Save Plan to Project (Without Running)"),
+                                egui::Button::new("⮫ Save Plan to Project (Without Running)"),
                             )
                             .clicked()
                         {
@@ -315,7 +315,7 @@ pub fn show_art_director_window(
                                 !pipeline_busy && queued_count > 0,
                                 egui::Button::new(
                                     egui::RichText::new(format!(
-                                        "🚀 Create Project & Batch-Generate {queued_count} Asset(s)"
+                                        "☄ Create Project & Batch-Generate {queued_count} Asset(s)"
                                     ))
                                     .strong(),
                                 ),

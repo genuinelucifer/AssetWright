@@ -68,8 +68,8 @@ pub fn show_scene_composer(
                         ));
                     }
                     ui.separator();
-                    ui.checkbox(&mut state.playing, "▶ Animate");
-                    ui.checkbox(&mut state.scroll_parallax, "🌄 Scroll Parallax");
+                    ui.checkbox(&mut state.playing, "⏵ Animate");
+                    ui.checkbox(&mut state.scroll_parallax, "🖼 Scroll Parallax");
                     ui.add(
                         egui::Slider::new(&mut state.pixel_zoom, 1.0..=4.0)
                             .text("Scale")

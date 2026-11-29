@@ -60,7 +60,7 @@ pub fn show_export_window(
 
     let mut keep_open = state.open;
 
-    egui::Window::new("📦 Export Ready-to-Use Engine Bundles")
+    egui::Window::new("🗄 Export Ready-to-Use Engine Bundles")
         .open(&mut keep_open)
         .resizable(true)
         .default_width(510.0)
@@ -84,7 +84,7 @@ pub fn show_export_window(
                         .desired_width(275.0)
                         .hint_text("exported_bundles"),
                 );
-                if ui.button("📁").on_hover_text("Browse export destination").clicked()
+                if ui.button("🗀").on_hover_text("Browse export destination").clicked()
                     && let Some(folder) = rfd::FileDialog::new()
                         .set_title("Choose Engine Export Folder")
                         .pick_folder()
@@ -111,7 +111,7 @@ pub fn show_export_window(
                 if ui
                     .add_enabled(
                         valid_req && has_active_spritesheet,
-                        egui::Button::new("📤 Export Current Asset"),
+                        egui::Button::new("⮪ Export Current Asset"),
                     )
                     .clicked()
                 {
@@ -124,7 +124,7 @@ pub fn show_export_window(
                         .add_enabled(
                             valid_req,
                             egui::Button::new(
-                                egui::RichText::new("📦 Export Entire Project Pack").strong(),
+                                egui::RichText::new("🗄 Export Entire Project Pack").strong(),
                             ),
                         )
                         .clicked()

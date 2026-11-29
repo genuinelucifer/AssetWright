@@ -256,9 +256,9 @@ impl ProjectAssetEntry {
     /// Compact stage badge string for the Project Assets sidebar list.
     pub fn status_badge(&self) -> &'static str {
         if self.completed || self.spritesheet_png.is_some() {
-            "✓ 2D•3D•Sheet"
+            "√ 2D•3D•Sheet"
         } else if self.model_glb.is_some() {
-            "◐ 2D•3D"
+            "◑ 2D•3D"
         } else if self.concept_rgba_png.is_some() {
             "◔ 2D"
         } else {
