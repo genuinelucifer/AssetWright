@@ -58,9 +58,12 @@ from image_to_3d import (  # noqa: E402
 
 # Minimum host RAM / GPU VRAM headroom required to keep BOTH Stage 1 and Stage 2 models cached
 # simultaneously during a cold load without starving desktop apps (Chrome, IDE, local LLM).
-MIN_HOST_RAM_GIB_FOR_DUAL_WARM_LOAD = 16.0
-MIN_FREE_VRAM_GIB_FOR_FLUX_LOAD = 36.0
-MIN_FREE_VRAM_GIB_FOR_HUNYUAN_LOAD = 22.0
+# With zero-mmap direct-to-VRAM streaming, steady-state worker CPU RAM is < 2.5 GiB and cold
+# load spikes stay under ~3.5-4.7 GiB, so we only evict when host RAM is genuinely tight or
+# free VRAM cannot fit the incoming stage.
+MIN_HOST_RAM_GIB_FOR_DUAL_WARM_LOAD = 6.0
+MIN_FREE_VRAM_GIB_FOR_FLUX_LOAD = 34.0
+MIN_FREE_VRAM_GIB_FOR_HUNYUAN_LOAD = 14.0
 
 
 def set_conv2d_padding_mode(module, seamless_mode: str):
@@ -297,7 +300,7 @@ class WarmModelState:
             # Re-check host RAM / VRAM headroom before loading Stage 2 Paint so desktop apps stay safe
             if (self.flux_entry is not None or self.birefnet_entry is not None) and (
                 host_mem_available_gib() < MIN_HOST_RAM_GIB_FOR_DUAL_WARM_LOAD
-                or vram_free_gib() < 12.0
+                or vram_free_gib() < 10.0
             ):
                 self.unload_stage1_locked()
                 print(
@@ -323,12 +326,12 @@ class WarmModelState:
         del raw_rgba
 
         try:
+            print('[PROGRESS] {"label":"3D Geometry DiT (Warm)","percent":45.0}', flush=True)
+            mesh = shapegen(image=image)[0]
+            print('[PROGRESS] {"label":"Optimizing 3D Mesh & UVs","percent":62.0}', flush=True)
+            mesh = postprocess_hunyuan_mesh(mesh)
+            print('[PROGRESS] {"label":"Multiview Texture Paint (Warm)","percent":80.0}', flush=True)
             with rocm_safe_sdpa_context():
-                print('[PROGRESS] {"label":"3D Geometry DiT (Warm)","percent":45.0}', flush=True)
-                mesh = shapegen(image=image)[0]
-                print('[PROGRESS] {"label":"Optimizing 3D Mesh & UVs","percent":62.0}', flush=True)
-                mesh = postprocess_hunyuan_mesh(mesh)
-                print('[PROGRESS] {"label":"Multiview Texture Paint (Warm)","percent":80.0}', flush=True)
                 mesh = texgen(mesh, image=image)
             print('[PROGRESS] {"label":"Exporting GLB","percent":95.0}', flush=True)
             mesh.export(str(output_path))

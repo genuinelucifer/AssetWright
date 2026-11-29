@@ -108,6 +108,17 @@ pub enum LogLevel {
     Error,
 }
 
+impl LogLevel {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Stage => "STAGE",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+}
+
 /// Single timestamped entry in the Live Console Log.
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -116,23 +127,77 @@ pub struct LogEntry {
     pub message: String,
 }
 
-/// Bounded ring-buffer of console output lines.
+/// Bounded ring-buffer of console output lines, optionally mirrored to a session log file.
 #[derive(Debug, Default)]
 pub struct LogBuffer {
     entries: VecDeque<LogEntry>,
+    log_file: Option<PathBuf>,
 }
 
 impl LogBuffer {
+    /// Mirrors all current and future log entries to `path` (best-effort append).
+    pub fn enable_session_log(&mut self, path: PathBuf) {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let _ = writeln!(f, "\n=== AssetWright session started {now} ===");
+            for entry in &self.entries {
+                let _ = writeln!(
+                    f,
+                    "[{}] [{}] {}",
+                    entry.timestamp,
+                    entry.level.tag(),
+                    entry.message
+                );
+            }
+        }
+        self.log_file = Some(path);
+    }
+
     pub fn push(&mut self, level: LogLevel, message: impl Into<String>) {
+        use std::io::Write;
         if self.entries.len() >= MAX_LOG_ENTRIES {
             self.entries.pop_front();
         }
         let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
+        let message = message.into();
+        if let Some(ref path) = self.log_file
+            && let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            let _ = writeln!(f, "[{timestamp}] [{}] {message}", level.tag());
+        }
         self.entries.push_back(LogEntry {
             timestamp,
             level,
-            message: message.into(),
+            message,
         });
+    }
+
+    /// Formats the full in-memory console buffer as newline-separated text for clipboard export.
+    pub fn format_all(&self) -> String {
+        let mut out = String::new();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "[{}] [{}] {}",
+                entry.timestamp,
+                entry.level.tag(),
+                entry.message
+            ));
+        }
+        out
     }
 
     pub fn clear(&mut self) {
@@ -290,6 +355,31 @@ mod tests {
         }
         assert_eq!(logs.len(), MAX_LOG_ENTRIES);
         assert_eq!(logs.iter().next().unwrap().message, "line 25");
+    }
+
+    #[test]
+    fn test_log_buffer_format_all_and_session_log() {
+        let tmp = std::env::temp_dir().join(format!(
+            "test_assetwright_session_{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut logs = LogBuffer::default();
+        logs.push(LogLevel::Stage, "Booting");
+        logs.enable_session_log(tmp.clone());
+        logs.push(LogLevel::Warn, "Low headroom");
+
+        let formatted = logs.format_all();
+        assert!(formatted.contains("[STAGE] Booting"));
+        assert!(formatted.contains("[WARN] Low headroom"));
+        assert_eq!(formatted.lines().count(), 2);
+
+        let on_disk = std::fs::read_to_string(&tmp).expect("read session log");
+        assert!(on_disk.contains("AssetWright session started"));
+        assert!(on_disk.contains("[STAGE] Booting"));
+        assert!(on_disk.contains("[WARN] Low headroom"));
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

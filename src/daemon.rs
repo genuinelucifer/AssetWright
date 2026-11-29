@@ -204,14 +204,26 @@ impl RunningDaemon {
                     sink_bg.emit(AppEvent::StageProgress(m));
                 }
                 StreamSegment::Line(line) => {
-                    let level = if line.starts_with("[STAGE]") {
-                        LogLevel::Stage
-                    } else if line.contains("Error") || line.contains("Traceback") {
-                        LogLevel::Error
+                    let lower = line.to_ascii_lowercase();
+                    let (level, msg) = if let Some(rest) = line.strip_prefix("[STAGE]") {
+                        (LogLevel::Stage, rest.trim_start().to_string())
+                    } else if let Some(rest) = line.strip_prefix("[WARN]") {
+                        (LogLevel::Warn, rest.trim_start().to_string())
+                    } else if let Some(rest) = line.strip_prefix("[INFO]") {
+                        (LogLevel::Info, rest.trim_start().to_string())
+                    } else if lower.starts_with("error:")
+                        || lower.starts_with("traceback")
+                        || lower.contains("runtimeerror:")
+                        || lower.contains("valueerror:")
+                        || lower.contains("typeerror:")
+                        || lower.contains("cuda out of memory")
+                        || lower.contains("hip out of memory")
+                    {
+                        (LogLevel::Error, line)
                     } else {
-                        LogLevel::Info
+                        (LogLevel::Info, line)
                     };
-                    sink_bg.emit(AppEvent::Log(level, line));
+                    sink_bg.emit(AppEvent::Log(level, msg));
                 }
             });
         });

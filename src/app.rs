@@ -116,6 +116,8 @@ impl AssetWrightApp {
         Self::apply_theme(&cc.egui_ctx, config.dark_mode);
         let model_viewer = ModelViewer::new_optional(cc.wgpu_render_state.as_ref());
         let mut app = Self::with_config_and_viewer(config_path, config, model_viewer);
+        app.logs
+            .enable_session_log(PathBuf::from("local").join("session.log"));
         app.spawn_llm_health_check(cc.egui_ctx.clone());
         app
     }
@@ -2452,6 +2454,16 @@ impl AssetWrightApp {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if !self.logs.is_empty() && ui.small_button("Clear").clicked() {
                                     self.logs.clear();
+                                }
+                                if !self.logs.is_empty()
+                                    && ui
+                                        .small_button("📋 Copy All")
+                                        .on_hover_text(
+                                            "Copy all console lines to clipboard (also saved to local/session.log)",
+                                        )
+                                        .clicked()
+                                {
+                                    ui.ctx().copy_text(self.logs.format_all());
                                 }
                             });
                         });

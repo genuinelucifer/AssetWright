@@ -16,6 +16,7 @@ from memory_utils import (  # noqa: E402
     drop_file_pagecache,
     host_mem_available_gib,
     host_rss_mib,
+    load_safetensors_streaming,
     rocm_safe_sdpa_context,
     trim_host_ram,
 )
@@ -54,9 +55,8 @@ def load_hunyuan_shapegen_direct(model_id: str, subfolder: str = "hunyuan3d-dit-
         with open(config_path, "r", encoding="utf-8") as f:
             config = yaml.safe_load(f)
 
-        # 1. Stream fp16 safetensors directly into GPU VRAM (0 MB CPU tensor dict)
-        raw_ckpt = safetensors.torch.load_file(ckpt_path, device="cuda:0")
-        drop_file_pagecache(ckpt_path)
+        # 1. Stream fp16 safetensors directly into GPU VRAM via zero-mmap pread
+        raw_ckpt = load_safetensors_streaming(ckpt_path, device="cuda:0")
 
         ckpt = {}
         for key in list(raw_ckpt.keys()):
@@ -152,6 +152,16 @@ def load_hunyuan_texgen_direct(model_id: str):
     def direct_gpu_load_sub_model(*args, **kwargs):
         sub_name = kwargs.get("name", "")
         class_name = str(kwargs.get("class_name", ""))
+        cached_folder = kwargs.get("cached_folder")
+        if (
+            isinstance(cached_folder, (str, os.PathLike))
+            and sub_name
+            and os.path.isfile(os.path.join(cached_folder, sub_name, "diffusion_pytorch_model.bin"))
+            and not os.path.isfile(
+                os.path.join(cached_folder, sub_name, "diffusion_pytorch_model.safetensors")
+            )
+        ):
+            kwargs["use_safetensors"] = False
         prev_torch_load = torch.load
         torch.load = direct_gpu_torch_load
         try:
@@ -368,8 +378,7 @@ def run_image_to_3d(input_path: Path, output_path: Path, model_id: str) -> Path:
 
     print("[STAGE] Reconstructing 3D character geometry (DiT Flow Matching)...", flush=True)
     print('[PROGRESS] {"label":"3D Geometry DiT","percent":45.0}', flush=True)
-    with rocm_safe_sdpa_context():
-        mesh = pipeline_shapegen(image=image)[0]
+    mesh = pipeline_shapegen(image=image)[0]
 
     # Free shape-DiT weights before mesh cleanup & multiview texture paint to minimize RAM/VRAM peak
     del pipeline_shapegen

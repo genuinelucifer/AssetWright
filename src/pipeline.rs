@@ -955,6 +955,7 @@ pub fn execute_pipeline_blocking(
         match asset_kind {
             AssetKind::HumanoidCharacter => {
                 cmd.arg("-b")
+                    .arg("--factory-startup")
                     .arg("-P")
                     .arg(&job.scripts.blender_to_spritesheet)
                     .arg("--")
@@ -987,6 +988,7 @@ pub fn execute_pipeline_blocking(
             }
             AssetKind::CreatureMonster(arch) => {
                 cmd.arg("-b")
+                    .arg("--factory-startup")
                     .arg("-P")
                     .arg(job.scripts.multi_asset_blender_script())
                     .arg("--")
@@ -1007,6 +1009,7 @@ pub fn execute_pipeline_blocking(
             }
             AssetKind::Prop3D(prop_style) => {
                 cmd.arg("-b")
+                    .arg("--factory-startup")
                     .arg("-P")
                     .arg(job.scripts.multi_asset_blender_script())
                     .arg("--")
@@ -1027,6 +1030,7 @@ pub fn execute_pipeline_blocking(
             }
             AssetKind::VfxFlipbook(preset) => {
                 cmd.arg("-b")
+                    .arg("--factory-startup")
                     .arg("-P")
                     .arg(job.scripts.multi_asset_blender_script())
                     .arg("--")
@@ -1540,9 +1544,12 @@ fn stream_pipe_lines<R: std::io::Read>(
             cancel.notify_pipe_closed();
         }
         StreamSegment::Line(cleaned) => {
-            let level = classify_log_line(&cleaned, is_stderr);
-            let _ = tx.send(AppEvent::Log(level, cleaned.clone()));
-            cancel.notify_pipe_closed();
+            if !is_verbose_blender_render_noise(&cleaned) {
+                let level = classify_log_line(&cleaned, is_stderr);
+                let display = strip_redundant_log_prefix(&cleaned).to_string();
+                let _ = tx.send(AppEvent::Log(level, display));
+                cancel.notify_pipe_closed();
+            }
 
             if let Ok(mut guard) = tail_lines.lock() {
                 if guard.len() >= 16 {
@@ -1554,9 +1561,27 @@ fn stream_pipe_lines<R: std::io::Read>(
     });
 }
 
+fn is_verbose_blender_render_noise(line: &str) -> bool {
+    line.starts_with("Fra:")
+        || line.starts_with("Time: ")
+        || line.starts_with("Saved: '")
+}
+
+fn strip_redundant_log_prefix(line: &str) -> &str {
+    for prefix in ["[STAGE]", "[INFO]", "[WARN]"] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return rest.trim_start();
+        }
+    }
+    line
+}
+
 fn classify_log_line(line: &str, is_stderr: bool) -> LogLevel {
     if line.starts_with("[STAGE]") {
         return LogLevel::Stage;
+    }
+    if line.starts_with("[WARN]") {
+        return LogLevel::Warn;
     }
     let lower = line.to_ascii_lowercase();
     if lower.starts_with("error:")
