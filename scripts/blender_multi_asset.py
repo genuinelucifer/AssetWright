@@ -507,9 +507,20 @@ def _build_creature_clip_frames(clip_name: str, archetype: str, h: float):
                     "rot": (0.0, 0.0, 0.0),
                     "scale": (1.0 / math.sqrt(br), 1.0 / math.sqrt(br), br),
                 })
-    elif key in ("action", "slash", "attack", "bite", "strike", "shoot", "cast"):
+    elif key in (
+        "action",
+        "slash",
+        "attack",
+        "bite",
+        "strike",
+        "lunge",
+        "dive_lunge",
+        "flying_lunge",
+        "shoot",
+        "cast",
+    ):
         if is_flyer:
-            # Flare wings high/back -> violent forward downstroke dive -> follow-through -> hover
+            # Flare wings high/back -> violent forward downstroke dive lunge -> follow-through -> hover
             poses = [
                 ((0.0, 0.04 * h, 0.11 * h), (-0.16, 0.0, 0.0), (1.0, 1.0, 1.0), (36.0, -24.0, 12.0)),
                 ((0.0, -0.07 * h, 0.03 * h), (0.22, 0.0, 0.0), (1.03, 1.03, 0.97), (-38.0, 28.0, -16.0)),
@@ -565,8 +576,8 @@ def _build_creature_clip_frames(clip_name: str, archetype: str, h: float):
             for i, (loc, rot, sc) in enumerate(poses):
                 frames.append({"name": f"death_{i:02d}", "loc": loc, "rot": rot, "scale": sc})
     else:
-        # Locomotion (`walk`, `run`, `dash`, `stride`, `flap`, `bounce`, etc.)
-        amp = 1.35 if key in ("run", "dash") else 1.0
+        # Locomotion (`fly`, `swoop`, `slither`, `bounce`, `stride`, `pounce`, `walk`, `run`, ...)
+        amp = 1.35 if key in ("run", "dash", "swoop", "pounce") else 1.0
         n_frames = 6
         for i in range(n_frames):
             ph = 2.0 * math.pi * (i / n_frames)
@@ -577,7 +588,7 @@ def _build_creature_clip_frames(clip_name: str, archetype: str, h: float):
                 sweep_deg = -22.0 * min(1.2, amp) * math.sin(ph)
                 # Body lifts right after power downstroke (phase-lagged vertical bob)
                 bob_z = (0.07 + 0.065 * amp * math.sin(ph - 1.4)) * h
-                pitch_x = 0.09 * amp * math.cos(ph)
+                pitch_x = (0.14 if key == "swoop" else 0.09) * amp * math.cos(ph)
                 frames.append({
                     "name": f"{key}_{i:02d}",
                     "loc": (0.0, 0.0, bob_z),
@@ -585,7 +596,17 @@ def _build_creature_clip_frames(clip_name: str, archetype: str, h: float):
                     "scale": (1.0, 1.0, 1.0),
                     "wing": (flap_deg, sweep_deg, tip_lag_deg),
                 })
-            elif archetype == "blob":
+            elif key == "slither":
+                # Low undulating S-wave glide with rhythmic stretch/compress (serpents, slugs, oozes)
+                wave = math.sin(ph)
+                stretch = math.cos(ph)
+                frames.append({
+                    "name": f"{key}_{i:02d}",
+                    "loc": (0.0, -0.025 * h * wave, 0.0),
+                    "rot": (0.04 * stretch, 0.0, 0.16 * wave),
+                    "scale": (1.0 - 0.08 * stretch, 1.0 + 0.10 * stretch, 1.0 - 0.03 * stretch),
+                })
+            elif archetype == "blob" or key == "bounce":
                 sq = 1.0 + 0.20 * amp * math.sin(ph)
                 inv = 1.0 / math.sqrt(max(0.4, sq))
                 frames.append({
@@ -596,9 +617,10 @@ def _build_creature_clip_frames(clip_name: str, archetype: str, h: float):
                 })
             else:
                 gallop = math.sin(ph)
+                lift = (0.11 if key == "pounce" else 0.06) * amp
                 frames.append({
                     "name": f"{key}_{i:02d}",
-                    "loc": (0.0, 0.0, abs(math.cos(ph)) * 0.06 * amp * h),
+                    "loc": (0.0, 0.0, abs(math.cos(ph)) * lift * h),
                     "rot": (0.14 * amp * gallop, 0.0, 0.0),
                     "scale": (1.0, 1.0 + 0.06 * amp * gallop, 1.0 - 0.04 * amp * gallop),
                 })
@@ -609,7 +631,7 @@ def build_creature_pose_plan(info, archetype: str, camera_mode: str, view_side: 
     h = info["span"]
     angles = camera_angles_for_mode(camera_mode, view_side, "creature", archetype=archetype)
 
-    default_move = "flap" if archetype == "flyer" else ("bounce" if archetype == "blob" else "stride")
+    default_move = "fly" if archetype == "flyer" else ("slither" if archetype == "blob" else "stride")
     if animations_csv and animations_csv.strip():
         clips = [c.strip().lower() for c in animations_csv.split(",") if c.strip()]
     else:

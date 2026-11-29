@@ -166,6 +166,66 @@ impl AssetKind {
         )
     }
 
+    /// Whether this asset pipeline uses named animation clip lists (`Clips:`).
+    pub fn uses_animation_clips(self) -> bool {
+        matches!(self, Self::HumanoidCharacter | Self::CreatureMonster(_))
+    }
+
+    /// Context-aware animation clip preset buttons `(label, csv)` tailored to this asset type.
+    pub fn clip_presets(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::HumanoidCharacter => &[
+                ("Core", "walk,idle,action"),
+                ("+Combat", "walk,idle,run,slash,action,hurt,death"),
+                ("All", "walk,idle,run,dash,slash,shoot,cast,action,hurt,death"),
+            ],
+            Self::CreatureMonster(CreatureArchetype::WingedFlyer) => &[
+                ("Core", "fly,idle"),
+                ("+Combat", "fly,idle,dive_lunge,hurt,death"),
+                ("All", "fly,idle,swoop,dive_lunge,hurt,death"),
+            ],
+            Self::CreatureMonster(CreatureArchetype::SlimeBlob) => &[
+                ("Core", "slither,idle"),
+                ("+Combat", "slither,idle,lunge,hurt,death"),
+                ("All", "slither,bounce,idle,lunge,hurt,death"),
+            ],
+            Self::CreatureMonster(CreatureArchetype::Quadruped) => &[
+                ("Core", "stride,idle"),
+                ("+Combat", "stride,idle,lunge,hurt,death"),
+                ("All", "stride,pounce,idle,bite,lunge,hurt,death"),
+            ],
+            _ => &[],
+        }
+    }
+
+    /// Default animation clips CSV for this asset category (empty when not clip-driven).
+    pub fn default_clips_csv(self) -> &'static str {
+        self.clip_presets()
+            .first()
+            .map(|(_, csv)| *csv)
+            .unwrap_or("")
+    }
+
+    /// Returns `true` if `csv` is empty or matches any built-in clip preset across asset types,
+    /// allowing automatic preset switching without overwriting a user's custom clip list.
+    pub fn is_known_clip_preset(csv: &str) -> bool {
+        let trimmed = csv.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let all_clip_kinds = [
+            Self::HumanoidCharacter,
+            Self::CreatureMonster(CreatureArchetype::Quadruped),
+            Self::CreatureMonster(CreatureArchetype::WingedFlyer),
+            Self::CreatureMonster(CreatureArchetype::SlimeBlob),
+        ];
+        all_clip_kinds.iter().any(|kind| {
+            kind.clip_presets()
+                .iter()
+                .any(|(_, preset_csv)| *preset_csv == trimmed)
+        })
+    }
+
     /// Seamless Conv2d tiling mode flag (`none`, `x`, `xy`) passed to `scripts/image_creator.py`.
     pub fn seamless_mode(self) -> &'static str {
         match self {
@@ -535,5 +595,29 @@ mod tests {
         assert!(!lower.contains("leg pouches"));
         assert!(lower.contains("sleek flush thigh plating"));
         assert!(lower.contains("smooth flush knee pads"));
+    }
+
+    #[test]
+    fn test_asset_kind_clip_presets_and_defaults() {
+        assert_eq!(
+            AssetKind::HumanoidCharacter.default_clips_csv(),
+            "walk,idle,action"
+        );
+        assert_eq!(
+            AssetKind::CreatureMonster(CreatureArchetype::WingedFlyer).default_clips_csv(),
+            "fly,idle"
+        );
+        assert_eq!(
+            AssetKind::CreatureMonster(CreatureArchetype::SlimeBlob).default_clips_csv(),
+            "slither,idle"
+        );
+        assert_eq!(
+            AssetKind::CreatureMonster(CreatureArchetype::Quadruped).default_clips_csv(),
+            "stride,idle"
+        );
+        assert!(!AssetKind::Prop3D(PropAnimStyle::TurntableSpin).uses_animation_clips());
+        assert!(AssetKind::is_known_clip_preset("walk,idle,action"));
+        assert!(AssetKind::is_known_clip_preset("fly,idle,dive_lunge,hurt,death"));
+        assert!(!AssetKind::is_known_clip_preset("custom_hover,fireball"));
     }
 }

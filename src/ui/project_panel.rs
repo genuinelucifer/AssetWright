@@ -188,14 +188,11 @@ pub fn show_project_sidebar_card(
             });
 
             // Collapsible Project Concept / Notes
-            let notes_toggle_label = if dialog.notes_expanded {
-                "▾ Project Notes & Concept"
-            } else {
-                "▸ Project Notes & Concept"
-            };
-            if ui.small_button(notes_toggle_label).clicked() {
-                dialog.notes_expanded = !dialog.notes_expanded;
-            }
+            crate::ui::disclosure_toggle_button(
+                ui,
+                &mut dialog.notes_expanded,
+                "Project Notes & Concept",
+            );
             if dialog.notes_expanded {
                 let cfg_mut = ws.config_mut();
                 if ui

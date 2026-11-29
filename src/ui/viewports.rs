@@ -5,8 +5,245 @@ use std::path::PathBuf;
 use eframe::egui;
 use egui_model_viewer::{ModelViewer, ModelViewerResponse};
 
+use crate::assets::{AssetKind, CreatureArchetype};
+use crate::config::{CameraMode, ViewSide};
 use crate::state::{LoadedImageAsset, PipelineStage, SpritesheetMeta};
 use crate::ui::animation_player::{SpriteAnimationPlayer, SpritesheetViewportLayout};
+
+/// Live left-panel pipeline selection passed to all 3 viewports so headers, summaries, and
+/// empty-state guidance adapt immediately as the user changes asset type, clips, or style options.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportContext<'a> {
+    pub asset_kind: AssetKind,
+    pub view_side: ViewSide,
+    pub camera_mode: CameraMode,
+    pub animations_csv: &'a str,
+    pub cel_shade: bool,
+    pub emit_normal_map: bool,
+    pub pixel_art_enabled: bool,
+}
+
+impl Default for ViewportContext<'static> {
+    fn default() -> Self {
+        Self {
+            asset_kind: AssetKind::HumanoidCharacter,
+            view_side: ViewSide::Left,
+            camera_mode: CameraMode::Side,
+            animations_csv: "walk,idle,action",
+            cel_shade: false,
+            emit_normal_map: false,
+            pixel_art_enabled: false,
+        }
+    }
+}
+
+impl<'a> ViewportContext<'a> {
+    fn formatted_clips(&self) -> String {
+        let raw = if self.animations_csv.trim().is_empty() {
+            self.asset_kind.default_clips_csv()
+        } else {
+            self.animations_csv.trim()
+        };
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn concept_header(&self) -> &'static str {
+        match self.asset_kind {
+            AssetKind::HumanoidCharacter => "1. 2D Character Concept (RGBA)",
+            AssetKind::CreatureMonster(_) => "1. 2D Creature Concept (RGBA)",
+            AssetKind::Prop3D(_) => "1. 2D Prop Concept (RGBA)",
+            AssetKind::ItemIcon2D => "1. 2D Item / Icon (RGBA)",
+            AssetKind::SeamlessTileset => "1. Seamless Base Tile (2D)",
+            AssetKind::ParallaxBackground => "1. Parallax Master Layer (2D)",
+            AssetKind::UiNineSlice => "1. UI Frame / Panel (2D)",
+            AssetKind::VfxFlipbook(_) => "1. 2D Concept — Not Required",
+        }
+    }
+
+    pub fn concept_busy_text(&self) -> &'static str {
+        match self.asset_kind {
+            AssetKind::HumanoidCharacter => "Generating A-pose 2D character & RGBA mask...",
+            AssetKind::CreatureMonster(_) => "Generating 2D creature concept & RGBA mask...",
+            AssetKind::Prop3D(_) => "Generating 2D prop concept & RGBA mask...",
+            AssetKind::ItemIcon2D => "Generating isolated 2D icon / item art...",
+            AssetKind::SeamlessTileset => "Generating seamless tileable terrain texture...",
+            AssetKind::ParallaxBackground => "Generating horizontal-looping parallax background...",
+            AssetKind::UiNineSlice => "Generating 2D UI frame / panel artwork...",
+            AssetKind::VfxFlipbook(_) => "Skipping Stage 1 (procedural VFX)...",
+        }
+    }
+
+    pub fn concept_placeholder(&self) -> String {
+        match self.asset_kind {
+            AssetKind::HumanoidCharacter => {
+                "2D A-pose RGBA character concept\nwill appear here after Stage 1".to_string()
+            }
+            AssetKind::CreatureMonster(arch) => format!(
+                "2D creature concept ({})\nwill appear here after Stage 1",
+                arch.label()
+            ),
+            AssetKind::Prop3D(style) => format!(
+                "2D isolated prop concept ({})\nwill appear here after Stage 1",
+                style.label()
+            ),
+            AssetKind::ItemIcon2D => {
+                "Isolated 2D item / icon artwork\nwill appear here after Stage 1".to_string()
+            }
+            AssetKind::SeamlessTileset => {
+                "Seamless tileable base terrain texture\nwill appear here after Stage 1".to_string()
+            }
+            AssetKind::ParallaxBackground => {
+                "Horizontal-looping master parallax image\nwill appear here after Stage 1"
+                    .to_string()
+            }
+            AssetKind::UiNineSlice => {
+                "2D UI frame / dialog panel artwork\nwill appear here after Stage 1".to_string()
+            }
+            AssetKind::VfxFlipbook(preset) => format!(
+                "Nothing required for Procedural VFX ({})\nStage 1 is skipped — rendered directly in Blender",
+                preset.label()
+            ),
+        }
+    }
+
+    pub fn model_3d_header(&self) -> &'static str {
+        match self.asset_kind {
+            AssetKind::HumanoidCharacter => "2. 3D Character (.glb)",
+            AssetKind::CreatureMonster(_) => "2. 3D Creature (.glb)",
+            AssetKind::Prop3D(_) => "2. 3D Prop (.glb)",
+            _ => "2. 3D Model — Not Required",
+        }
+    }
+
+    pub fn model_3d_placeholder(&self) -> String {
+        match self.asset_kind {
+            AssetKind::HumanoidCharacter => {
+                "3D textured character (.glb) will appear here\nLeft-drag: Orbit • Right-drag: Pan • Scroll: Zoom".to_string()
+            }
+            AssetKind::CreatureMonster(arch) => format!(
+                "3D textured creature ({}) will appear here\nLeft-drag: Orbit • Right-drag: Pan • Scroll: Zoom",
+                arch.label()
+            ),
+            AssetKind::Prop3D(_) => {
+                "3D textured prop (.glb) will appear here\nLeft-drag: Orbit • Right-drag: Pan • Scroll: Zoom".to_string()
+            }
+            other => format!(
+                "Nothing required for {}\nThis pipeline skips 3D mesh reconstruction",
+                other.label()
+            ),
+        }
+    }
+
+    pub fn output_header(&self) -> &'static str {
+        match self.asset_kind {
+            AssetKind::HumanoidCharacter => "3. Character Spritesheet",
+            AssetKind::CreatureMonster(_) => "3. Creature Spritesheet",
+            AssetKind::Prop3D(_) => "3. 3D Prop Spritesheet",
+            AssetKind::VfxFlipbook(_) => "3. VFX Flipbook Sheet",
+            AssetKind::SeamlessTileset => "3. 16-Tile Autotile Sheet",
+            AssetKind::ParallaxBackground => "3. Parallax Depth Layers (4×)",
+            AssetKind::UiNineSlice => "3. 9-Slice UI Panel",
+            AssetKind::ItemIcon2D => "3. Multi-Size Icon Pack",
+        }
+    }
+
+    pub fn output_config_summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        match self.asset_kind {
+            AssetKind::HumanoidCharacter => {
+                parts.push(self.view_side.as_cli_str().to_string());
+                if self.camera_mode != CameraMode::Side {
+                    parts.push(self.camera_mode.as_cli_str().to_string());
+                }
+                let clips = self.formatted_clips();
+                if !clips.is_empty() {
+                    parts.push(clips);
+                }
+            }
+            AssetKind::CreatureMonster(arch) => {
+                let short = match arch {
+                    CreatureArchetype::Quadruped => "Quadruped",
+                    CreatureArchetype::WingedFlyer => "Winged",
+                    CreatureArchetype::SlimeBlob => "Blob",
+                };
+                parts.push(short.to_string());
+                parts.push(self.view_side.as_cli_str().to_string());
+                if self.camera_mode != CameraMode::Side {
+                    parts.push(self.camera_mode.as_cli_str().to_string());
+                }
+                let clips = self.formatted_clips();
+                if !clips.is_empty() {
+                    parts.push(clips);
+                }
+            }
+            AssetKind::Prop3D(style) => {
+                parts.push(style.as_cli_str().to_string());
+                parts.push(self.view_side.as_cli_str().to_string());
+                if self.camera_mode != CameraMode::Side {
+                    parts.push(self.camera_mode.as_cli_str().to_string());
+                }
+            }
+            AssetKind::VfxFlipbook(preset) => {
+                parts.push(preset.as_cli_str().to_string());
+                parts.push(self.view_side.as_cli_str().to_string());
+            }
+            AssetKind::SeamlessTileset => parts.push("4×4 Autotile".to_string()),
+            AssetKind::ParallaxBackground => parts.push("4 Layers".to_string()),
+            AssetKind::UiNineSlice => parts.push("9-Slice".to_string()),
+            AssetKind::ItemIcon2D => parts.push("32–256px Icons".to_string()),
+        }
+        if self.asset_kind.uses_stage2_3d() {
+            if self.cel_shade {
+                parts.push("Cel".to_string());
+            }
+            if self.emit_normal_map {
+                parts.push("Normals".to_string());
+            }
+        }
+        if self.pixel_art_enabled {
+            parts.push("Pixel-Art".to_string());
+        }
+        parts.join(" • ")
+    }
+
+    pub fn output_placeholder(&self) -> String {
+        match self.asset_kind {
+            AssetKind::HumanoidCharacter => format!(
+                "Character spritesheet & live animation player will appear here after Stage 3\nPlanned: {}",
+                self.output_config_summary()
+            ),
+            AssetKind::CreatureMonster(_) => format!(
+                "Creature spritesheet & live animation player will appear here after Stage 3\nPlanned: {}",
+                self.output_config_summary()
+            ),
+            AssetKind::Prop3D(style) => format!(
+                "3D Prop spritesheet ({}) will appear here after Stage 3\nPlanned: {}",
+                style.label(),
+                self.output_config_summary()
+            ),
+            AssetKind::VfxFlipbook(preset) => format!(
+                "Procedural VFX flipbook ({}) will appear here after Stage 3",
+                preset.label()
+            ),
+            AssetKind::SeamlessTileset => {
+                "16-tile 4×4 autotile sheet & 3×3 seamless repeat preview\nwill appear here after generation".to_string()
+            }
+            AssetKind::ParallaxBackground => {
+                "4 horizontal-looping parallax depth layers (Sky -> Foreground)\nwill appear here after generation".to_string()
+            }
+            AssetKind::UiNineSlice => {
+                "9-slice UI frame with detected stretch margins\nwill appear here after generation".to_string()
+            }
+            AssetKind::ItemIcon2D => {
+                "Multi-size 2D icon pack (32px • 64px • 128px • 256px)\nwill appear here after Stage 1".to_string()
+            }
+        }
+    }
+}
 
 /// Interactive zoom & pan transform for a 2D asset canvas (Viewport 1 or Viewport 3).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -141,11 +378,12 @@ pub fn paint_checkerboard(painter: &egui::Painter, rect: egui::Rect, dark_mode: 
     }
 }
 
-/// Renders Viewport 1: 2D Isolated RGBA Character Concept.
+/// Renders Viewport 1: Stage 1 2D Concept / Base Texture / Icon preview.
 pub fn show_concept_viewport(
     ui: &mut egui::Ui,
     asset: Option<&LoadedImageAsset>,
     stage: &PipelineStage,
+    vp_ctx: &ViewportContext<'_>,
     vp_settings: &mut ViewportSettings,
     actions: &mut ViewportActions,
 ) {
@@ -153,7 +391,7 @@ pub fn show_concept_viewport(
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.strong("1. 2D Concept (RGBA)");
+                ui.strong(vp_ctx.concept_header());
                 if let Some(img) = asset {
                     ui.weak(format!("{}×{}", img.width, img.height));
                 }
@@ -228,12 +466,12 @@ pub fn show_concept_viewport(
                     img.path.display()
                 ));
             } else if *stage == PipelineStage::GeneratingImage {
-                paint_centered_busy(ui, inner, "Generating A-pose 2D character & RGBA mask...");
+                paint_centered_busy(ui, inner, vp_ctx.concept_busy_text());
             } else {
                 paint_centered_multiline(
                     &painter,
                     inner,
-                    "2D A-pose RGBA concept image\nwill appear here after Stage 1",
+                    &vp_ctx.concept_placeholder(),
                     egui::FontId::proportional(13.0),
                     ui.visuals().weak_text_color(),
                 );
@@ -249,18 +487,19 @@ pub fn show_concept_viewport(
     });
 }
 
-/// Renders Viewport 2: Interactive 3D GLB Character Viewer (`egui_model_viewer`).
+/// Renders Viewport 2: Interactive 3D GLB Viewer (`egui_model_viewer`).
 pub fn show_model_3d_viewport(
     ui: &mut egui::Ui,
     viewer: &mut ModelViewer,
     stage: &PipelineStage,
+    vp_ctx: &ViewportContext<'_>,
     actions: &mut ViewportActions,
 ) {
     viewport_card_frame(ui).show(ui, |ui| {
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.strong("2. 3D Character (.glb)");
+                ui.strong(vp_ctx.model_3d_header());
                 if viewer.has_model() {
                     ui.weak("Interactive");
                 }
@@ -343,7 +582,7 @@ pub fn show_model_3d_viewport(
                     paint_centered_multiline(
                         &ui.painter_at(inner_rect),
                         inner_rect,
-                        "3D textured character (.glb) will appear here\nLeft-drag: Orbit • Right-drag: Pan • Scroll: Zoom",
+                        &vp_ctx.model_3d_placeholder(),
                         egui::FontId::proportional(13.0),
                         ui.visuals().weak_text_color(),
                     );
@@ -353,7 +592,8 @@ pub fn show_model_3d_viewport(
     });
 }
 
-/// Renders Viewport 3: Packed 2D Character Spritesheet (`1536×768` • `6×3` grid).
+/// Renders Viewport 3: Packed 2D Spritesheet / Autotile / Parallax / 9-Slice / Icon Pack.
+#[allow(clippy::too_many_arguments)]
 pub fn show_spritesheet_viewport(
     ui: &mut egui::Ui,
     asset: Option<&LoadedImageAsset>,
@@ -361,9 +601,45 @@ pub fn show_spritesheet_viewport(
     meta: &SpritesheetMeta,
     stage: &PipelineStage,
     has_run_dir: bool,
+    vp_ctx: &ViewportContext<'_>,
     vp_settings: &mut ViewportSettings,
     actions: &mut ViewportActions,
 ) {
+    let is_tileset =
+        meta.camera_mode == "autotile_16" || vp_ctx.asset_kind == AssetKind::SeamlessTileset;
+    let is_parallax =
+        meta.camera_mode == "parallax_4" || vp_ctx.asset_kind == AssetKind::ParallaxBackground;
+    let is_static_2d = meta.camera_mode == "ui_nine_slice"
+        || meta.camera_mode == "static"
+        || matches!(
+            vp_ctx.asset_kind,
+            AssetKind::UiNineSlice | AssetKind::ItemIcon2D
+        );
+
+    // Clamp stale layout modes when switching between animated sheets, tilesets, parallax, and static 2D
+    if is_tileset {
+        if matches!(
+            vp_settings.spritesheet_layout,
+            SpritesheetViewportLayout::PlayerOnly | SpritesheetViewportLayout::ParallaxScroll
+        ) {
+            vp_settings.spritesheet_layout = SpritesheetViewportLayout::SplitSheetAndPlayer;
+        }
+    } else if is_parallax {
+        if !matches!(
+            vp_settings.spritesheet_layout,
+            SpritesheetViewportLayout::ParallaxScroll | SpritesheetViewportLayout::SheetOnly
+        ) {
+            vp_settings.spritesheet_layout = SpritesheetViewportLayout::ParallaxScroll;
+        }
+    } else if is_static_2d {
+        vp_settings.spritesheet_layout = SpritesheetViewportLayout::SheetOnly;
+    } else if matches!(
+        vp_settings.spritesheet_layout,
+        SpritesheetViewportLayout::TiledRepeat3x3 | SpritesheetViewportLayout::ParallaxScroll
+    ) {
+        vp_settings.spritesheet_layout = SpritesheetViewportLayout::SplitSheetAndPlayer;
+    }
+
     let active_display_asset = if vp_settings.show_normal_map {
         normal_asset.or(asset)
     } else {
@@ -373,15 +649,19 @@ pub fn show_spritesheet_viewport(
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.strong("3. Generated Spritesheet");
+                ui.strong(vp_ctx.output_header());
+                let cfg_summary = vp_ctx.output_config_summary();
                 if let Some(img) = active_display_asset {
                     ui.weak(format!(
-                        "{}×{} • {}×{} Grid",
+                        "{}×{} • {}×{} Grid • {}",
                         img.width,
                         img.height,
                         meta.columns,
-                        meta.rows.len()
+                        meta.rows.len(),
+                        cfg_summary
                     ));
+                } else if !cfg_summary.is_empty() {
+                    ui.weak(cfg_summary);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if asset.is_some()
@@ -439,55 +719,80 @@ pub fn show_spritesheet_viewport(
                         ui.checkbox(&mut vp_settings.show_normal_map, "🗺 Normal")
                             .on_hover_text("Preview baked 2D camera-space normal map spritesheet");
                     }
-                    if active_display_asset.is_some() {
+                    if active_display_asset.is_some() && !is_static_2d {
                         ui.separator();
-                        if meta.camera_mode == "parallax_4" {
-                            let is_par = vp_settings.spritesheet_layout
-                                == SpritesheetViewportLayout::ParallaxScroll;
-                            if ui
-                                .selectable_label(is_par, "🌄 Parallax")
-                                .on_hover_text("Live multi-speed scrolling parallax layer preview")
-                                .clicked()
-                            {
-                                vp_settings.spritesheet_layout =
-                                    SpritesheetViewportLayout::ParallaxScroll;
+                        if is_tileset {
+                            for (mode, label, tip) in [
+                                (
+                                    SpritesheetViewportLayout::TiledRepeat3x3,
+                                    "🔁 3×3 Tile",
+                                    "Inspect seamless center tile repeated 3×3 with zero borders",
+                                ),
+                                (
+                                    SpritesheetViewportLayout::SheetOnly,
+                                    "▦ 4×4 Sheet",
+                                    "Show full-width 16-tile autotile sheet only",
+                                ),
+                                (
+                                    SpritesheetViewportLayout::SplitSheetAndPlayer,
+                                    "◫ Sheet + 3×3",
+                                    "Show 4×4 autotile sheet alongside live 3×3 seamless tile preview",
+                                ),
+                            ] {
+                                if ui
+                                    .selectable_label(vp_settings.spritesheet_layout == mode, label)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    vp_settings.spritesheet_layout = mode;
+                                }
                             }
-                        }
-                        if meta.camera_mode == "autotile_16" {
-                            let is_tile = vp_settings.spritesheet_layout
-                                == SpritesheetViewportLayout::TiledRepeat3x3;
-                            if ui
-                                .selectable_label(is_tile, "🔁 3×3 Tile")
-                                .on_hover_text("Inspect seamless center tile repeated 3×3 with zero borders")
-                                .clicked()
-                            {
-                                vp_settings.spritesheet_layout =
-                                    SpritesheetViewportLayout::TiledRepeat3x3;
+                        } else if is_parallax {
+                            for (mode, label, tip) in [
+                                (
+                                    SpritesheetViewportLayout::SheetOnly,
+                                    "▦ Layers",
+                                    "Show stacked parallax layer sheet",
+                                ),
+                                (
+                                    SpritesheetViewportLayout::ParallaxScroll,
+                                    "🌄 Parallax",
+                                    "Live multi-speed scrolling parallax layer preview",
+                                ),
+                            ] {
+                                if ui
+                                    .selectable_label(vp_settings.spritesheet_layout == mode, label)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    vp_settings.spritesheet_layout = mode;
+                                }
                             }
-                        }
-                        for (mode, label, tip) in [
-                            (
-                                SpritesheetViewportLayout::PlayerOnly,
-                                "🎬 Anim",
-                                "Show full-width live 2D animation previewer",
-                            ),
-                            (
-                                SpritesheetViewportLayout::SheetOnly,
-                                "▦ Sheet",
-                                "Show full-width spritesheet grid only",
-                            ),
-                            (
-                                SpritesheetViewportLayout::SplitSheetAndPlayer,
-                                "◫ Split",
-                                "Show spritesheet grid alongside live 2D animation player",
-                            ),
-                        ] {
-                            if ui
-                                .selectable_label(vp_settings.spritesheet_layout == mode, label)
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                vp_settings.spritesheet_layout = mode;
+                        } else {
+                            for (mode, label, tip) in [
+                                (
+                                    SpritesheetViewportLayout::PlayerOnly,
+                                    "🎬 Anim",
+                                    "Show full-width live 2D animation previewer",
+                                ),
+                                (
+                                    SpritesheetViewportLayout::SheetOnly,
+                                    "▦ Sheet",
+                                    "Show full-width spritesheet grid only",
+                                ),
+                                (
+                                    SpritesheetViewportLayout::SplitSheetAndPlayer,
+                                    "◫ Split",
+                                    "Show spritesheet grid alongside live 2D animation player",
+                                ),
+                            ] {
+                                if ui
+                                    .selectable_label(vp_settings.spritesheet_layout == mode, label)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    vp_settings.spritesheet_layout = mode;
+                                }
                             }
                         }
                     }
@@ -525,12 +830,16 @@ pub fn show_spritesheet_viewport(
                                 .max_rect(right_rect)
                                 .layout(egui::Layout::top_down(egui::Align::Min)),
                             |ui| {
-                                vp_settings.anim_player.show(
-                                    ui,
-                                    img,
-                                    meta,
-                                    vp_settings.spritesheet_checkerboard,
-                                );
+                                if is_tileset {
+                                    render_tiled_repeat_preview(ui, img, meta);
+                                } else {
+                                    vp_settings.anim_player.show(
+                                        ui,
+                                        img,
+                                        meta,
+                                        vp_settings.spritesheet_checkerboard,
+                                    );
+                                }
                             },
                         );
                     }
@@ -568,7 +877,7 @@ pub fn show_spritesheet_viewport(
                     paint_centered_multiline(
                         &painter,
                         inner,
-                        "Character spritesheet & live animation player (Walk • Idle • Jump & Fall) will appear here after Stage 3",
+                        &vp_ctx.output_placeholder(),
                         egui::FontId::proportional(13.0),
                         ui.visuals().weak_text_color(),
                     );
@@ -926,13 +1235,20 @@ mod tests {
         let meta = SpritesheetMeta::default();
 
         let target = egui::Rect::from_min_size(egui::pos2(50.0, 40.0), egui::vec2(420.0, 320.0));
+        let vp_ctx = ViewportContext::default();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             let resp = ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(target)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
                 |ui| {
-                    show_model_3d_viewport(ui, &mut viewer, &PipelineStage::Idle, &mut actions);
+                    show_model_3d_viewport(
+                        ui,
+                        &mut viewer,
+                        &PipelineStage::Idle,
+                        &vp_ctx,
+                        &mut actions,
+                    );
                 },
             );
             assert!(
@@ -954,6 +1270,7 @@ mod tests {
                         &meta,
                         &PipelineStage::Idle,
                         false,
+                        &vp_ctx,
                         &mut settings,
                         &mut actions,
                     );
@@ -980,5 +1297,32 @@ mod tests {
 
         xf.reset();
         assert!(xf.is_default());
+    }
+
+    #[test]
+    fn test_viewport_context_adapts_labels_for_tiles_creatures_and_vfx() {
+        let tiles_ctx = ViewportContext {
+            asset_kind: AssetKind::SeamlessTileset,
+            ..ViewportContext::default()
+        };
+        assert!(tiles_ctx.concept_header().contains("Tile"));
+        assert!(tiles_ctx.model_3d_header().contains("Not Required"));
+        assert!(tiles_ctx.model_3d_placeholder().contains("Nothing required"));
+        assert!(tiles_ctx.output_header().contains("Autotile"));
+
+        let flyer_ctx = ViewportContext {
+            asset_kind: AssetKind::CreatureMonster(CreatureArchetype::WingedFlyer),
+            view_side: ViewSide::Right,
+            animations_csv: "fly,idle,dive_lunge",
+            cel_shade: true,
+            ..ViewportContext::default()
+        };
+        assert!(flyer_ctx.output_header().contains("Creature"));
+        let summary = flyer_ctx.output_config_summary();
+        assert!(summary.contains("Winged"));
+        assert!(summary.contains("RIGHT"));
+        assert!(summary.contains("dive_lunge"));
+        assert!(summary.contains("Cel"));
+        assert!(flyer_ctx.output_placeholder().contains("dive_lunge"));
     }
 }

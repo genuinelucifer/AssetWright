@@ -43,9 +43,10 @@ use crate::ui::project_panel::{
 };
 use crate::ui::scene_composer::{SceneComposerState, SceneSpriteEntry, show_scene_composer};
 use crate::ui::settings::{render_binary_badge, show_settings_window};
+use crate::ui::disclosure_toggle_button;
 use crate::ui::viewports::{
-    ViewportActions, ViewportSettings, show_concept_viewport, show_model_3d_viewport,
-    show_spritesheet_viewport,
+    ViewportActions, ViewportContext, ViewportSettings, show_concept_viewport,
+    show_model_3d_viewport, show_spritesheet_viewport,
 };
 
 /// Active central workspace tab (`🖼 Studio` 3-pane asset inspector vs. `🕹 Scene` mockup stage).
@@ -1032,6 +1033,15 @@ impl AssetWrightApp {
         });
     }
 
+    /// Updates `self.config.asset_kind` and switches `animations_csv` to the new category's
+    /// idiomatic default clips when the current list is empty or still a built-in preset.
+    fn apply_asset_kind(&mut self, new_kind: AssetKind) {
+        self.config.asset_kind = new_kind;
+        if AssetKind::is_known_clip_preset(&self.config.animations_csv) {
+            self.config.animations_csv = new_kind.default_clips_csv().to_string();
+        }
+    }
+
     /// Spawns a background worker to classify `self.raw_prompt` into an [`AssetKind`] via Local LLM
     /// (with instant offline heuristic fallback).
     pub fn spawn_asset_classification(&mut self, ctx: egui::Context) {
@@ -1040,7 +1050,7 @@ impl AssetWrightApp {
             return;
         }
         // Apply fast heuristic immediately so UI responds in <1ms even while LLM verifies
-        self.config.asset_kind = classify_prompt_heuristic(&raw);
+        self.apply_asset_kind(classify_prompt_heuristic(&raw));
         self.sync_ui_to_active_project_asset_and_save();
 
         let llm_cfg = self.build_llm_client_config();
@@ -1515,7 +1525,7 @@ impl AssetWrightApp {
                     }
                 },
                 AppEvent::AssetKindClassified(detected) => {
-                    self.config.asset_kind = detected;
+                    self.apply_asset_kind(detected);
                     self.persist_config();
                     self.sync_ui_to_active_project_asset_and_save();
                     self.logs.push(
@@ -1609,9 +1619,12 @@ impl AssetWrightApp {
                         if m.camera_mode == "parallax_4" {
                             self.viewport_settings.spritesheet_layout =
                                 SpritesheetViewportLayout::ParallaxScroll;
-                        } else if m.camera_mode == "ui_nine_slice" {
+                        } else if m.camera_mode == "ui_nine_slice" || m.camera_mode == "static" {
                             self.viewport_settings.spritesheet_layout =
                                 SpritesheetViewportLayout::SheetOnly;
+                        } else {
+                            self.viewport_settings.spritesheet_layout =
+                                SpritesheetViewportLayout::SplitSheetAndPlayer;
                         }
                     }
                     self.progress.spritesheet = StepState::Done { elapsed_secs };
@@ -2326,14 +2339,11 @@ impl AssetWrightApp {
 
                         // Collapsible Camera Projection, Motion Library & Pixel-Art Post-FX
                         ui.add_space(4.0);
-                        let style_hdr = if self.style_options_open {
-                            "▾ 🎨 Camera, Motions & Pixel-Art Style"
-                        } else {
-                            "▸ 🎨 Camera, Motions & Pixel-Art Style"
-                        };
-                        if ui.small_button(style_hdr).clicked() {
-                            self.style_options_open = !self.style_options_open;
-                        }
+                        disclosure_toggle_button(
+                            ui,
+                            &mut self.style_options_open,
+                            "🎨 Camera, Motions & Pixel-Art Style",
+                        );
                         if self.style_options_open {
                             self.render_style_and_motion_card(ui, is_busy);
                         }
@@ -2444,13 +2454,11 @@ impl AssetWrightApp {
                         // 5. Collapsible Live Console Log
                         // ---------------------------------------------------------
                         ui.horizontal(|ui| {
-                            let arrow = if self.console_open { "▼" } else { "▶" };
-                            if ui
-                                .button(format!("{arrow} Live Console ({})", self.logs.len()))
-                                .clicked()
-                            {
-                                self.console_open = !self.console_open;
-                            }
+                            disclosure_toggle_button(
+                                ui,
+                                &mut self.console_open,
+                                format!("Live Console ({})", self.logs.len()),
+                            );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if !self.logs.is_empty() && ui.small_button("Clear").clicked() {
                                     self.logs.clear();
@@ -2560,6 +2568,16 @@ impl AssetWrightApp {
                 avail_rect.max,
             );
 
+            let vp_ctx = ViewportContext {
+                asset_kind: self.config.asset_kind,
+                view_side: self.config.view_side,
+                camera_mode: self.config.camera_mode,
+                animations_csv: &self.config.animations_csv,
+                cel_shade: self.config.cel_shade,
+                emit_normal_map: self.config.emit_normal_map,
+                pixel_art_enabled: self.config.pixel_art.enabled,
+            };
+
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(top_left_rect)
@@ -2569,6 +2587,7 @@ impl AssetWrightApp {
                         ui,
                         self.concept_asset.as_ref(),
                         &self.stage,
+                        &vp_ctx,
                         &mut self.viewport_settings,
                         &mut actions,
                     );
@@ -2584,6 +2603,7 @@ impl AssetWrightApp {
                         ui,
                         &mut self.model_viewer,
                         &self.stage,
+                        &vp_ctx,
                         &mut actions,
                     );
                 },
@@ -2601,6 +2621,7 @@ impl AssetWrightApp {
                         &self.spritesheet_meta,
                         &self.stage,
                         self.last_run_dir.is_some(),
+                        &vp_ctx,
                         &mut self.viewport_settings,
                         &mut actions,
                     );
@@ -2682,70 +2703,77 @@ impl AssetWrightApp {
             .corner_radius(6.0)
             .show(ui, |ui| {
                 let mut changed = false;
-                ui.horizontal(|ui| {
-                    ui.label("Camera:");
-                    egui::ComboBox::from_id_salt("camera_mode_combo")
-                        .selected_text(self.config.camera_mode.label())
-                        .width(175.0)
-                        .show_ui(ui, |ui| {
-                            for cm in [
-                                CameraMode::Side,
-                                CameraMode::TopDown4,
-                                CameraMode::Iso4,
-                                CameraMode::Iso8,
-                            ] {
-                                if ui
-                                    .selectable_value(&mut self.config.camera_mode, cm, cm.label())
-                                    .changed()
-                                {
-                                    changed = true;
+                let kind = self.config.asset_kind;
+                if kind.uses_stage3_blender() {
+                    ui.horizontal(|ui| {
+                        ui.label("Camera:");
+                        egui::ComboBox::from_id_salt("camera_mode_combo")
+                            .selected_text(self.config.camera_mode.label())
+                            .width(175.0)
+                            .show_ui(ui, |ui| {
+                                for cm in [
+                                    CameraMode::Side,
+                                    CameraMode::TopDown4,
+                                    CameraMode::Iso4,
+                                    CameraMode::Iso8,
+                                ] {
+                                    if ui
+                                        .selectable_value(&mut self.config.camera_mode, cm, cm.label())
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
                                 }
-                            }
-                        });
-                });
+                            });
+                    });
+                }
 
-                ui.horizontal(|ui| {
-                    ui.label("Clips:");
-                    if ui
-                        .add_enabled(
-                            !is_busy,
-                            egui::TextEdit::singleline(&mut self.config.animations_csv)
-                                .hint_text("walk,idle,action,run,slash,hurt,death")
-                                .desired_width(ui.available_width().max(80.0)),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    for (preset_label, csv) in [
-                        ("Core", "walk,idle,action"),
-                        ("+Combat", "walk,idle,run,slash,action,hurt,death"),
-                        ("All", "walk,idle,run,dash,slash,shoot,cast,action,hurt,death"),
-                    ] {
-                        if ui.small_button(preset_label).clicked() {
-                            self.config.animations_csv = csv.to_string();
+                if kind.uses_animation_clips() {
+                    ui.horizontal(|ui| {
+                        ui.label("Clips:");
+                        if ui
+                            .add_enabled(
+                                !is_busy,
+                                egui::TextEdit::singleline(&mut self.config.animations_csv)
+                                    .hint_text(kind.default_clips_csv())
+                                    .desired_width(ui.available_width().max(80.0)),
+                            )
+                            .changed()
+                        {
                             changed = true;
                         }
-                    }
-                });
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        for &(preset_label, csv) in kind.clip_presets() {
+                            if ui
+                                .small_button(preset_label)
+                                .on_hover_text(csv)
+                                .clicked()
+                            {
+                                self.config.animations_csv = csv.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+                }
 
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .checkbox(&mut self.config.cel_shade, "Cel-Shade")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if ui
-                        .checkbox(&mut self.config.emit_normal_map, "2D Normal Map")
-                        .on_hover_text("Bake matching camera-space normal map sheet for 2D lighting")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                });
+                if kind.uses_stage2_3d() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .checkbox(&mut self.config.cel_shade, "Cel-Shade")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.config.emit_normal_map, "2D Normal Map")
+                            .on_hover_text("Bake matching camera-space normal map sheet for 2D lighting")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                }
 
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
@@ -2845,7 +2873,7 @@ impl AssetWrightApp {
                     for candidate in AssetKind::ALL_CATEGORIES {
                         let is_sel = self.config.asset_kind.same_top_category(candidate);
                         if ui.selectable_label(is_sel, candidate.label()).clicked() && !is_sel {
-                            self.config.asset_kind = candidate;
+                            self.apply_asset_kind(candidate);
                             kind_changed = true;
                         }
                     }
@@ -2878,7 +2906,7 @@ impl AssetWrightApp {
                                     .selectable_value(&mut arch, opt, opt.label())
                                     .changed()
                                 {
-                                    self.config.asset_kind = AssetKind::CreatureMonster(arch);
+                                    self.apply_asset_kind(AssetKind::CreatureMonster(arch));
                                     kind_changed = true;
                                 }
                             }
