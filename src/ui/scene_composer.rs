@@ -68,7 +68,14 @@ pub fn show_scene_composer(
                         ));
                     }
                     ui.separator();
-                    ui.checkbox(&mut state.playing, "⏵ Animate");
+                    let anim_btn_label = if state.playing { "⏸ Pause" } else { "⏵ Play" };
+                    if ui
+                        .small_button(anim_btn_label)
+                        .on_hover_text("Play or pause sprite animations on the stage")
+                        .clicked()
+                    {
+                        state.playing = !state.playing;
+                    }
                     ui.checkbox(&mut state.scroll_parallax, "🖼 Scroll Parallax");
                     ui.add(
                         egui::Slider::new(&mut state.pixel_zoom, 1.0..=4.0)
@@ -261,7 +268,7 @@ pub fn show_scene_composer(
                     }
                     resp.on_hover_text(format!("{} ({}) — Drag to move", actor.name, actor.kind.label()));
 
-                    // Compute animated frame UV from row 0
+                    // Compute frame UV from row 0 (static 2D icons/UI stay on their crispest frame)
                     let cols = actor.meta.columns.max(1) as usize;
                     let rows = actor.meta.rows.len().max(1) as f32;
                     let frame_count = actor
@@ -270,7 +277,17 @@ pub fn show_scene_composer(
                         .first()
                         .map(|r| r.frame_count.max(1) as usize)
                         .unwrap_or(1);
-                    let frame_idx = if state.playing && frame_count > 1 {
+                    let is_static_ui = matches!(
+                        actor.kind,
+                        AssetKind::ItemIcon2D | AssetKind::UiNineSlice
+                    );
+                    let frame_idx = if is_static_ui {
+                        if actor.meta.camera_mode == "icon_pack" {
+                            frame_count.saturating_sub(1)
+                        } else {
+                            0
+                        }
+                    } else if state.playing && frame_count > 1 {
                         ((now * state.fps.max(1.0) as f64) as usize) % frame_count
                     } else {
                         0

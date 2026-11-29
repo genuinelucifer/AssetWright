@@ -120,18 +120,20 @@ def parse_args(argv=None):
 
 
 def configure_seamless_conv2d(module, mode: str):
-    """Patches `nn.Conv2d` layers for seamless `xy` or axis-specific circular wraparound."""
-    if mode == "none" or module is None:
+    """Patches `nn.Conv2d` layers for seamless 2D (`xy`) circular wraparound.
+
+    Note: PyTorch `padding_mode="circular"` wraps BOTH X and Y axes, so we intentionally skip it
+    for horizontal-only (`x`) parallax vistas (where wrapping dark ground into bright sky inside a
+    tiled FLUX.2 VAE decoder causes rainbow top-tile corruption; Rust `make_horizontal_seamless()`
+    handles horizontal parallax looping cleanly instead).
+    """
+    if mode != "xy" or module is None:
         return
     import torch.nn as nn
 
     for sub in module.modules():
         if isinstance(sub, nn.Conv2d):
-            if mode == "xy":
-                sub.padding_mode = "circular"
-            elif mode in ("x", "y"):
-                # PyTorch circular padding wraps seamlessly across tile boundaries
-                sub.padding_mode = "circular"
+            sub.padding_mode = "circular"
 
 
 def sanitize_rgba_image(image, alpha_cutoff: int = 32, min_border_ratio: float = 0.14):
@@ -311,10 +313,12 @@ def run_generation(args) -> Path:
         flush=True,
     )
 
-    if args.seamless != "none":
+    if args.seamless == "xy":
         if hasattr(pipe, "transformer"):
-            configure_seamless_conv2d(pipe.transformer, args.seamless)
-        configure_seamless_conv2d(pipe.vae, args.seamless)
+            configure_seamless_conv2d(pipe.transformer, "xy")
+        configure_seamless_conv2d(pipe.vae, "xy")
+        if hasattr(pipe.vae, "disable_tiling"):
+            pipe.vae.disable_tiling()
 
     segmenter = None
     if not args.skip_isolation:

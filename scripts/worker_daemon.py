@@ -71,7 +71,11 @@ def set_conv2d_padding_mode(module, seamless_mode: str):
         return
     import torch.nn as nn
 
-    target = "circular" if seamless_mode in ("x", "y", "xy") else "zeros"
+    # PyTorch `Conv2d(padding_mode="circular")` wraps BOTH X and Y axes. Only apply it for true 2D
+    # (`xy`) tilesets — applying it to horizontal-only (`x`) parallax vistas wraps dark ground into
+    # bright sky and destabilizes tiled FLUX.2 VAE decoding (causing rainbow top-tile artifacts).
+    # Horizontal parallax seamlessness is handled cleanly in Rust via `make_horizontal_seamless()`.
+    target = "circular" if seamless_mode == "xy" else "zeros"
     for sub in module.modules():
         if isinstance(sub, nn.Conv2d):
             sub.padding_mode = target
@@ -198,10 +202,16 @@ class WarmModelState:
             print(f"[STAGE] Reusing warm VRAM FLUX.2 ({model_id})...", flush=True)
             pipe = self.flux_entry[1]
 
+        use_xy_circular = seamless == "xy"
         try:
-            if hasattr(pipe, "transformer"):
-                set_conv2d_padding_mode(pipe.transformer, seamless)
-            set_conv2d_padding_mode(pipe.vae, seamless)
+            if use_xy_circular:
+                if hasattr(pipe, "transformer"):
+                    set_conv2d_padding_mode(pipe.transformer, "xy")
+                set_conv2d_padding_mode(pipe.vae, "xy")
+                # Disable VAE tiling during 2D circular decode so circular padding wraps the true
+                # 1024x1024 outer tile edges instead of internal 512px tiles.
+                if hasattr(pipe.vae, "disable_tiling"):
+                    pipe.vae.disable_tiling()
 
             segmenter = None
             if not skip_isolation:
@@ -253,10 +263,12 @@ class WarmModelState:
 
             del raw_img, clean_asset
         finally:
-            if seamless != "none":
+            if use_xy_circular:
                 if hasattr(pipe, "transformer"):
                     set_conv2d_padding_mode(pipe.transformer, "none")
                 set_conv2d_padding_mode(pipe.vae, "none")
+                if hasattr(pipe.vae, "enable_tiling"):
+                    pipe.vae.enable_tiling()
             trim_host_ram(empty_vram_cache=True)
 
         resolved = str(output_path.resolve())
