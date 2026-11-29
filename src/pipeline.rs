@@ -1004,8 +1004,25 @@ pub fn execute_pipeline_blocking(
                     .arg(&frames_dir)
                     .arg("--meta")
                     .arg(&spritesheet_meta_path)
+                    .arg("--view-side")
+                    .arg(job.config.view_side.as_cli_str())
                     .arg("--frame-size")
                     .arg(job.config.frame_size.to_string());
+
+                if job.config.camera_mode != CameraMode::Side {
+                    cmd.arg("--camera-mode")
+                        .arg(job.config.camera_mode.as_cli_str());
+                }
+                let anim_trimmed = job.config.animations_csv.trim();
+                if !anim_trimmed.is_empty() {
+                    cmd.arg("--animations").arg(anim_trimmed);
+                }
+                if job.config.cel_shade {
+                    cmd.arg("--cel-shade");
+                }
+                if job.config.emit_normal_map {
+                    cmd.arg("--emit-normals").arg(&normal_spritesheet_path);
+                }
             }
             AssetKind::Prop3D(prop_style) => {
                 cmd.arg("-b")
@@ -1025,8 +1042,21 @@ pub fn execute_pipeline_blocking(
                     .arg(&frames_dir)
                     .arg("--meta")
                     .arg(&spritesheet_meta_path)
+                    .arg("--view-side")
+                    .arg(job.config.view_side.as_cli_str())
                     .arg("--frame-size")
                     .arg(job.config.frame_size.to_string());
+
+                if job.config.camera_mode != CameraMode::Side {
+                    cmd.arg("--camera-mode")
+                        .arg(job.config.camera_mode.as_cli_str());
+                }
+                if job.config.cel_shade {
+                    cmd.arg("--cel-shade");
+                }
+                if job.config.emit_normal_map {
+                    cmd.arg("--emit-normals").arg(&normal_spritesheet_path);
+                }
             }
             AssetKind::VfxFlipbook(preset) => {
                 cmd.arg("-b")
@@ -1044,8 +1074,15 @@ pub fn execute_pipeline_blocking(
                     .arg(&frames_dir)
                     .arg("--meta")
                     .arg(&spritesheet_meta_path)
+                    .arg("--view-side")
+                    .arg(job.config.view_side.as_cli_str())
                     .arg("--frame-size")
                     .arg(job.config.frame_size.to_string());
+
+                if job.config.camera_mode != CameraMode::Side {
+                    cmd.arg("--camera-mode")
+                        .arg(job.config.camera_mode.as_cli_str());
+                }
             }
             _ => unreachable!(),
         }
